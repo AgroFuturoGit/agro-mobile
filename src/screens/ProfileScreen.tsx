@@ -135,7 +135,7 @@ export function ProfileScreen() {
           <Divider />
           <List.Item
             title="Limpar dados em cache"
-            description="Mantém a fila de envio intacta"
+            description="As colheitas ainda não enviadas continuam guardadas"
             left={(props) => <List.Icon {...props} icon="broom" />}
             onPress={handleClearCache}
           />

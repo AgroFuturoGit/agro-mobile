@@ -132,8 +132,8 @@ export function LoginScreen({ mode = "initial", onSuccess, onCancel }: Props) {
             </Text>
             <Text variant="bodyMedium" style={styles.muted}>
               {mode === "reauth"
-                ? "Entre novamente para sincronizar os registros guardados no aparelho."
-                : "Planejamento e apontamento de produção — funciona sem sinal."}
+                ? "Sua sessão expirou. Entre de novo para enviar o que ficou guardado no aparelho."
+                : "Registre suas colheitas no campo, mesmo sem internet."}
             </Text>
           </View>
 

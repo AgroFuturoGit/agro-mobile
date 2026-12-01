@@ -10,21 +10,20 @@ import {
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { Button, HelperText, Text, TextInput } from "react-native-paper";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { DateField } from "@/components/DateField";
 import { LocationMap } from "@/components/LocationMap";
 import { PhotoCapture } from "@/components/PhotoCapture";
 import { useSync } from "@/contexts/SyncContext";
+import { unitLabel } from "@/domain/catalog";
 import {
   createProductionExecution,
   enqueueExecutionAttachments,
   updateProductionExecution,
 } from "@/domain/production";
 import { ApiError, parseFieldErrors } from "@/lib/api";
-import {
-  type Attachment,
-  discardAttachmentFile,
-} from "@/lib/attachments";
+import { type Attachment, discardAttachmentFile } from "@/lib/attachments";
 import {
   formatDate,
   formatDateTime,
@@ -50,9 +49,25 @@ import { brand, spacing } from "@/theme";
 type Props = NativeStackScreenProps<RootStackParamList, "ExecutionForm">;
 
 export function ExecutionFormScreen({ route, navigation }: Props) {
+  // Os formulários abrem em tela cheia, sem cabeçalho: sem a margem do
+  // sistema o título fica colado no relógio (MOB-24).
+  const insets = useSafeAreaInsets();
   const { plan, execution } = route.params;
   const { online } = useSync();
   const isEditing = execution !== undefined;
+
+  // A quantidade é digitada na unidade da cultura e convertida para kg, que é
+  // como o backend compara com a meta. Plano em cache antigo pode vir sem peso.
+  const unidade = unitLabel(plan.crop?.unit);
+  const pesoDaUnidadeKg = plan.crop?.unitWeightKg ?? 1;
+  const dicaDaUnidade =
+    plan.crop?.unit === "SACK"
+      ? `Em sacas de ${pesoDaUnidadeKg.toLocaleString("pt-BR")} kg.`
+      : plan.crop?.unit === "BOX"
+        ? `Em caixas de ${pesoDaUnidadeKg.toLocaleString("pt-BR")} kg.`
+        : plan.crop?.unit === "TON"
+          ? "Em toneladas."
+          : "Em quilos.";
 
   const [actualYield, setActualYield] = useState(
     execution ? String(execution.actualYield).replace(".", ",") : "",
@@ -112,9 +127,11 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
     if (localizacaoSalva) return;
 
     let ativo = true;
-    void captureCoordinates(LOCATION_TIMEOUT_BACKGROUND_MS).then((resultado) => {
-      if (ativo) setLocation(resultado);
-    });
+    void captureCoordinates(LOCATION_TIMEOUT_BACKGROUND_MS).then(
+      (resultado) => {
+        if (ativo) setLocation(resultado);
+      },
+    );
     return () => {
       ativo = false;
     };
@@ -172,12 +189,18 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
     const parsedDate = parseDateInput(harvestDate);
 
     const nextErrors: typeof errors = {};
+    // Mesmas regras da API, para o erro aparecer aqui e não virar item
+    // recusado na fila quando o registro for feito sem sinal.
     if (parsedYield === null) {
       nextErrors.actualYield = "Informe a quantidade colhida";
-    } else if (parsedYield < 0) {
-      nextErrors.actualYield = "A quantidade não pode ser negativa";
+    } else if (parsedYield <= 0) {
+      nextErrors.actualYield = "A quantidade precisa ser maior que zero";
     }
-    if (!parsedDate) nextErrors.harvestDate = "Use o formato dd/mm/aaaa";
+    if (!parsedDate) {
+      nextErrors.harvestDate = "Use o formato dd/mm/aaaa";
+    } else if (parsedDate > toIsoDate()) {
+      nextErrors.harvestDate = "A data da colheita não pode ser futura";
+    }
 
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
@@ -207,6 +230,7 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
 
     const payload = {
       actualYield: parsedYield as number,
+      actualYieldKg: (parsedYield as number) * pesoDaUnidadeKg,
       harvestDate: parsedDate as string,
       latitude: coords?.latitude ?? null,
       longitude: coords?.longitude ?? null,
@@ -247,12 +271,13 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
       if (error instanceof ApiError) {
         const fields = parseFieldErrors(error.payload);
         setErrors({
-          actualYield: fields.actualYield,
-          harvestDate: fields.harvestDate,
+          actualYield:
+            fields.quantity ?? fields.quantityKg ?? fields.actualYield,
+          harvestDate: fields.harvestedAt ?? fields.harvestDate,
           form: Object.keys(fields).length === 0 ? error.message : undefined,
         });
       } else {
-        setErrors({ form: "Não foi possível salvar o apontamento." });
+        setErrors({ form: "Não foi possível salvar a colheita." });
       }
       setSubmitting(false);
     }
@@ -264,12 +289,18 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       <ScrollView
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[
+          styles.content,
+          {
+            paddingTop: spacing.xl + insets.top,
+            paddingBottom: spacing.xl + insets.bottom,
+          },
+        ]}
         keyboardShouldPersistTaps="handled"
       >
         <View>
           <Text variant="titleMedium" style={styles.bold}>
-            {isEditing ? "Editar apontamento" : "Registrar colheita"}
+            {isEditing ? "Editar colheita" : "Registrar colheita"}
           </Text>
           <Text variant="bodySmall" style={styles.muted}>
             {plan.crop?.name ?? "Plano"} · {plan.harvest?.label ?? "—"}
@@ -295,7 +326,7 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
 
         <View>
           <TextInput
-            label="Quantidade colhida"
+            label={`Quantidade colhida (${unidade})`}
             value={actualYield}
             onChangeText={setActualYield}
             mode="outlined"
@@ -305,8 +336,7 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
             disabled={submitting}
           />
           <HelperText type={errors.actualYield ? "error" : "info"} visible>
-            {errors.actualYield ??
-              "Mesma unidade usada na produção esperada do plano."}
+            {errors.actualYield ?? dicaDaUnidade}
           </HelperText>
         </View>
 
@@ -365,7 +395,7 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
             />
             <Text variant="bodySmall" style={styles.locationText}>
               {locationRemoved
-                ? "Sem localização — este apontamento será salvo sem posição."
+                ? "Sem localização: a colheita será salva sem a posição."
                 : recapturing || location === null
                   ? "Obtendo a localização..."
                   : location.status === "ok"
@@ -382,7 +412,7 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
           {!locationRemoved && !recapturing && location?.status === "ok" ? (
             <Text variant="bodySmall" style={styles.locationOrigin}>
               {mantendoPosicaoSalva
-                ? `Registrada ${location.coordinates.recordedAt ? formatDateTime(location.coordinates.recordedAt) : "no apontamento"}`
+                ? `Registrada ${location.coordinates.recordedAt ? formatDateTime(location.coordinates.recordedAt) : "ao registrar"}`
                 : "Capturada agora"}
             </Text>
           ) : null}
@@ -434,7 +464,7 @@ export function ExecutionFormScreen({ route, navigation }: Props) {
                 onPress={() =>
                   void openInMaps(
                     (location as { coordinates: Coordinates }).coordinates,
-                    "Local do apontamento",
+                    "Local da colheita",
                   )
                 }
                 disabled={submitting || recapturing}
