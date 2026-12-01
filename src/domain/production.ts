@@ -1,8 +1,14 @@
 import { apiRequest } from "@/lib/api";
-import { CacheKeys } from "@/lib/cache";
+import type { Attachment } from "@/lib/attachments";
+import { CacheKeys, readCache, writeCache } from "@/lib/cache";
 import { formatDate, formatNumber } from "@/lib/format";
 import { mutate, type MutationResult } from "@/lib/mutate";
-import { createLocalId, isLocalId, type OutboxEntry } from "@/lib/outbox";
+import {
+  createLocalId,
+  enqueue,
+  isLocalId,
+  type OutboxEntry,
+} from "@/lib/outbox";
 
 // ----- Tipos de domínio -----
 
@@ -29,6 +35,11 @@ export type ProductionPlan = {
   expectedYield: number;
   plannedPlantingDate: string | null;
   createdAt: string | null;
+  /**
+   * Versão do registro no servidor. É o que uma edição envia de volta como
+   * `baseUpdatedAt` para que o servidor detecte alteração concorrente.
+   */
+  updatedAt: string | null;
   /** Preenchido só quando o registro ainda não foi aceito pela API. */
   pending: PendingState;
 };
@@ -38,7 +49,19 @@ export type ProductionExecution = {
   productionPlanId: string;
   actualYield: number;
   harvestDate: string | null;
+  /**
+   * Onde o apontamento foi feito. Ausente quando o GPS não respondeu, estava
+   * desligado ou teve a permissão negada — nada disso impede o registro.
+   */
+  latitude: number | null;
+  longitude: number | null;
+  /** Raio de erro da leitura, em metros. */
+  locationAccuracy: number | null;
+  /** Quando o GPS obteve a posição — não quando o apontamento foi salvo. */
+  locationRecordedAt: string | null;
   createdAt: string | null;
+  /** Ver `ProductionPlan.updatedAt`. */
+  updatedAt: string | null;
   pending: PendingState;
 };
 
@@ -69,6 +92,18 @@ export type ProductionPlanUpdatePayload = {
 export type ProductionExecutionWritePayload = {
   actualYield: number;
   harvestDate: string;
+  /**
+   * Capturadas no momento em que o usuário salvou. Vão no corpo da requisição
+   * e, por isso, ficam congeladas no item da fila: quando o despacho acontecer,
+   * horas depois, a posição enviada continua sendo a do trabalho em campo — e
+   * não a de onde o sinal de internet voltou.
+   */
+  latitude?: number | null;
+  longitude?: number | null;
+  locationAccuracy?: number | null;
+  locationRecordedAt?: string | null;
+  /** Apaga a posição gravada. Nulo significa "não mexer", então remover exige sinal próprio. */
+  clearLocation?: boolean;
 };
 
 // ----- Respostas da API -----
@@ -89,6 +124,7 @@ type PlanApiResponse = {
   expectedYield: number | string;
   plannedPlantingDate: string | null;
   createdAt: string | null;
+  updatedAt: string | null;
 };
 
 type ExecutionApiResponse = {
@@ -96,7 +132,12 @@ type ExecutionApiResponse = {
   productionPlanId: string;
   actualYield: number | string;
   harvestDate: string | null;
+  latitude: number | string | null;
+  longitude: number | string | null;
+  locationAccuracy: number | string | null;
+  locationRecordedAt: string | null;
   createdAt: string | null;
+  updatedAt: string | null;
 };
 
 type ComparisonApiResponse = {
@@ -106,6 +147,16 @@ type ComparisonApiResponse = {
   difference: number | string;
   percentageRealized: number | string;
 };
+
+/**
+ * Como `num`, mas preserva a ausência. Zero é uma coordenada válida (o meridiano
+ * de Greenwich, a linha do equador), então cair para 0 inventaria uma posição.
+ */
+function optionalNum(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 
 function num(value: number | string | null | undefined): number {
   if (value === null || value === undefined) return 0;
@@ -131,6 +182,7 @@ function mapPlan(raw: PlanApiResponse): ProductionPlan {
     expectedYield: num(raw.expectedYield),
     plannedPlantingDate: raw.plannedPlantingDate ?? null,
     createdAt: raw.createdAt ?? null,
+    updatedAt: raw.updatedAt ?? null,
     pending: null,
   };
 }
@@ -141,7 +193,12 @@ function mapExecution(raw: ExecutionApiResponse): ProductionExecution {
     productionPlanId: raw.productionPlanId,
     actualYield: num(raw.actualYield),
     harvestDate: raw.harvestDate ?? null,
+    latitude: optionalNum(raw.latitude),
+    longitude: optionalNum(raw.longitude),
+    locationAccuracy: optionalNum(raw.locationAccuracy),
+    locationRecordedAt: raw.locationRecordedAt ?? null,
     createdAt: raw.createdAt ?? null,
+    updatedAt: raw.updatedAt ?? null,
     pending: null,
   };
 }
@@ -208,6 +265,7 @@ export function createProductionPlan(
     expectedYield: payload.expectedYield,
     plannedPlantingDate: payload.plannedPlantingDate ?? null,
     createdAt: null,
+    updatedAt: null,
     pending: "create",
   };
 
@@ -244,17 +302,23 @@ export function updateProductionPlan(
     pending: "update",
   };
 
+  // A versão que o usuário tinha em mãos ao abrir o formulário. Vai no corpo
+  // para o servidor arbitrar e fica no item da fila para que o despacho, que
+  // pode acontecer horas depois, continue comparando contra ela.
+  const body = { ...payload, baseUpdatedAt: plan.updatedAt };
+
   return mutate<ProductionPlan>({
     request: () =>
       apiRequest<PlanApiResponse>(`/production-plans/${plan.id}`, {
         method: "PUT",
-        body: payload,
+        body,
       }).then(mapPlan),
     queue: {
       kind: "plan.update",
       method: "PUT",
       path: `/production-plans/${plan.id}`,
-      body: payload,
+      body,
+      baseUpdatedAt: plan.updatedAt,
       label: `Editar plano — ${plan.crop?.name ?? "cultura"}`,
       snapshot,
       meta: { farmerId, planId: plan.id },
@@ -292,7 +356,12 @@ export function createProductionExecution(
     productionPlanId: planId,
     actualYield: payload.actualYield,
     harvestDate: payload.harvestDate,
+    latitude: payload.latitude ?? null,
+    longitude: payload.longitude ?? null,
+    locationAccuracy: payload.locationAccuracy ?? null,
+    locationRecordedAt: payload.locationRecordedAt ?? null,
     createdAt: null,
+    updatedAt: null,
     pending: "create",
   };
 
@@ -326,20 +395,37 @@ export function updateProductionExecution(
     ...execution,
     actualYield: payload.actualYield,
     harvestDate: payload.harvestDate,
+    // Espelha a regra do backend: apagar é explícito, recapturar substitui a
+    // leitura inteira, e não mandar nada preserva o que já estava lá.
+    latitude: payload.clearLocation
+      ? null
+      : (payload.latitude ?? execution.latitude),
+    longitude: payload.clearLocation
+      ? null
+      : (payload.longitude ?? execution.longitude),
+    locationAccuracy: payload.clearLocation
+      ? null
+      : (payload.locationAccuracy ?? execution.locationAccuracy),
+    locationRecordedAt: payload.clearLocation
+      ? null
+      : (payload.locationRecordedAt ?? execution.locationRecordedAt),
     pending: "update",
   };
+
+  const body = { ...payload, baseUpdatedAt: execution.updatedAt };
 
   return mutate<ProductionExecution>({
     request: () =>
       apiRequest<ExecutionApiResponse>(
         `/production-executions/${execution.id}`,
-        { method: "PUT", body: payload },
+        { method: "PUT", body },
       ).then(mapExecution),
     queue: {
       kind: "execution.update",
       method: "PUT",
       path: `/production-executions/${execution.id}`,
-      body: payload,
+      body,
+      baseUpdatedAt: execution.updatedAt,
       label: `Editar apontamento de ${formatDate(payload.harvestDate)}`,
       snapshot,
       meta: { planId, executionId: execution.id },
@@ -369,6 +455,31 @@ export function deleteProductionExecution(
   });
 }
 
+/**
+ * Sempre pela fila, mesmo com rede: o upload depende de o apontamento já
+ * existir no servidor, e criado offline o id dele ainda é provisório. No mesmo
+ * recurso da fila, a foto só sobe depois dele e com o id já trocado — e o
+ * retentar com espera crescente vem junto.
+ */
+export async function enqueueExecutionAttachments(
+  executionId: string,
+  planId: string,
+  harvestDate: string,
+  attachments: Attachment[],
+): Promise<void> {
+  for (const attachment of attachments) {
+    await enqueue({
+      kind: "attachment.upload",
+      method: "POST",
+      path: `/production-executions/${executionId}/attachments?clientId=${attachment.clientId}`,
+      label: `Foto do apontamento de ${formatDate(harvestDate)}`,
+      upload: attachment,
+      meta: { planId, executionId },
+      invalidates: [CacheKeys.executions(planId)],
+    });
+  }
+}
+
 // ----- Sobreposição do que está na fila -----
 //
 // O cache guarda o que a API devolveu; a fila guarda o que o usuário fez
@@ -382,9 +493,7 @@ export function overlayPlans(
 ): ProductionPlan[] {
   // `plan.update`/`plan.delete` também gravam `farmerId` em `meta`, então
   // um filtro só cobre criação, edição e exclusão.
-  const pending = entries.filter(
-    (entry) => entry.meta.farmerId === farmerId,
-  );
+  const pending = entries.filter((entry) => entry.meta.farmerId === farmerId);
 
   let result = [...cached];
 
@@ -471,4 +580,39 @@ export function computeComparison(
 /** Plano ainda não aceito pela API não tem id real — não aceita filho. */
 export function canReceiveExecutions(plan: ProductionPlan): boolean {
   return !isLocalId(plan.id);
+}
+
+// ----- Reconciliação de conflito -----
+
+/**
+ * Grava localmente a versão que o servidor devolveu junto de um 409.
+ *
+ * Registrado na fila por `setConflictReconciler` no boot: a fila detecta o
+ * conflito, mas quem sabe interpretar o corpo de um plano ou de um apontamento
+ * é o domínio. A tela é avisada pela invalidação que o próprio despacho dispara.
+ */
+export async function reconcileProductionConflict(
+  entry: OutboxEntry,
+  serverVersion: unknown,
+): Promise<void> {
+  if (entry.kind.startsWith("plan.")) {
+    const plan = mapPlan(serverVersion as PlanApiResponse);
+    await writeCache(CacheKeys.plan(plan.id), plan);
+    return;
+  }
+
+  if (entry.kind.startsWith("execution.")) {
+    const execution = mapExecution(serverVersion as ExecutionApiResponse);
+    const key = CacheKeys.executions(execution.productionPlanId);
+
+    // A tela lê a lista de apontamentos, não o apontamento isolado: trocar o
+    // item dentro da lista é o que faz a correção aparecer.
+    const cached = await readCache<ProductionExecution[]>(key);
+    if (!cached) return;
+
+    const atualizada = cached.data.map((item) =>
+      item.id === execution.id ? execution : item,
+    );
+    await writeCache(key, atualizada);
+  }
 }

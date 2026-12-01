@@ -1,9 +1,6 @@
 /**
- * Formatadores pt-BR sem depender de `Intl`.
- *
- * O suporte a `Intl` varia entre Hermes/JSC e versões de Android, e número
- * errado numa tela de produção agrícola é pior do que feio — então a
- * formatação é feita à mão.
+ * Formatadores pt-BR à mão: o suporte a `Intl` varia entre Hermes, JSC e
+ * versões do Android, e número errado num apontamento é pior do que feio.
  */
 
 export function formatNumber(value: number, fractionDigits = 2): string {
@@ -49,6 +46,19 @@ export function toIsoDate(date: Date = new Date()): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+/**
+ * Só dígitos sobrevivem — inclusive em texto colado — e as barras entram
+ * sozinhas. A API só aceita data, e digitar barra no celular é desconfortável
+ * para quem está em campo, de pé.
+ */
+export function maskDateInput(input: string): string {
+  const digitos = input.replace(/\D/g, "").slice(0, 8);
+
+  if (digitos.length <= 2) return digitos;
+  if (digitos.length <= 4) return `${digitos.slice(0, 2)}/${digitos.slice(2)}`;
+  return `${digitos.slice(0, 2)}/${digitos.slice(2, 4)}/${digitos.slice(4)}`;
+}
+
 /** Aceita `dd/MM/yyyy` ou `yyyy-MM-dd` e devolve `yyyy-MM-dd` — ou null. */
 export function parseDateInput(input: string): string | null {
   const trimmed = input.trim();
@@ -81,35 +91,40 @@ function isRealDate(iso: string): boolean {
 }
 
 /**
- * Aceita vírgula decimal (teclado pt-BR) e também ponto decimal.
- *
- * O ponto é ambíguo em pt-BR: `1.234` é milhar, `12.5` é decimal. Remover todo
- * ponto sem olhar o contexto transformava `12.5` em `125` — um erro de dez
- * vezes num apontamento de colheita, gravado sem aviso nenhum.
- *
- * Regra aplicada:
- * - havendo vírgula, ela é o decimal e os pontos são milhar (`1.234,56`);
- * - sem vírgula, o ponto só é milhar quando separa grupos de exatamente três
- *   dígitos (`1.234`, `1.234.567`); nos outros casos é decimal (`12.5`, `0.75`).
+ * O ponto é ambíguo em pt-BR: `1.234` é milhar, `12.5` é decimal. Havendo
+ * vírgula, ela é o decimal e os pontos são milhar; sem vírgula, o ponto só é
+ * milhar quando separa grupos de exatamente três dígitos.
  */
 export function parseDecimal(input: string): number | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
   const normalized = trimmed.includes(",")
-    ? trimmed.replace(/\./g, "").replace(",", ".")
+    ? // A vírgula é sempre o separador decimal; o ponto, se houver, é milhar.
+      trimmed.replace(/\./g, "").replace(",", ".")
     : looksLikeThousandGroups(trimmed)
       ? trimmed.replace(/\./g, "")
       : trimmed;
+
+  // Validar antes de converter: o `Number` aceita `0x10`, `1e3` e `Infinity`,
+  // e todos passavam direto para o banco.
+  if (!PLAIN_NUMBER.test(normalized)) return null;
 
   const parsed = Number(normalized);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
 /** `1.234` e `1.234.567` são milhar; `12.5` e `1.2345` não. */
+/**
+ * Grupos de milhar. O primeiro nunca começa com zero: sem isso, quem digitasse
+ * meio quilo num teclado que só tem ponto via o app gravar 500.
+ */
 function looksLikeThousandGroups(value: string): boolean {
-  return /^-?\d{1,3}(\.\d{3})+$/.test(value);
+  return /^-?[1-9]\d{0,2}(\.\d{3})+$/.test(value);
 }
+
+/** O que sobra depois de normalizar precisa ser isto, e nada além. */
+const PLAIN_NUMBER = /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
 
 export function formatCpf(cpf: string | null | undefined): string {
   if (!cpf) return "—";

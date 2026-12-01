@@ -37,6 +37,19 @@ export const theme = {
     outlineVariant: "#EEF2F6",
     error: brand.danger,
     errorContainer: brand.dangerLight,
+    /*
+     * Sem isto, toda superfície elevada sai lilás: as cores do `MD3LightTheme`
+     * já vêm calculadas do roxo padrão (`level3` é `rgb(238, 232, 244)`), e
+     * sobrescrever `primary` não as recalcula.
+     */
+    elevation: {
+      level0: "transparent",
+      level1: brand.surface,
+      level2: brand.surface,
+      level3: brand.surface,
+      level4: "#FBFDFC",
+      level5: "#F7FBF9",
+    },
   },
 };
 

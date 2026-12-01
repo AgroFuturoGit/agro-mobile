@@ -115,6 +115,103 @@ O fluxo mais maduro do front web, portado por inteiro:
   - **TECHNICIAN** → seleção restrita aos agricultores atribuídos a ele, via
     `GET /technicians/me/farmers`.
 
+### Localização do apontamento
+
+Ao abrir o formulário de apontamento o app pede a permissão de localização —
+ali, e não no boot, para que o pedido chegue junto da ação que o justifica — e
+já inicia a leitura. Ao salvar, as coordenadas entram no corpo da requisição e,
+por consequência, ficam **congeladas no item da fila**: quando o despacho
+acontecer, horas depois, a posição enviada continua sendo a do trabalho em
+campo, e não a de onde o sinal de internet voltou.
+
+O prazo do GPS depende de quem está esperando, e por isso são três:
+
+| Momento               | Prazo | Por quê                                                                                                              |
+| :-------------------- | ----: | :------------------------------------------------------------------------------------------------------------------- |
+| Ao abrir o formulário |  25 s | Corre enquanto o usuário digita quantidade e data. Ninguém espera por ela, então o GPS tem tempo real de achar sinal |
+| Botão **Atualizar**   |  15 s | O usuário pediu e vê o indicador girando                                                                             |
+| Ao tocar em salvar    |   5 s | Só se a leitura de abertura falhou. Aqui ele quer o registro gravado, não a coordenada                               |
+
+Passado o prazo, o apontamento é salvo sem coordenada e a tela explica por quê.
+Obter posição não é instantâneo: com o aparelho recém-ligado, sob mata fechada
+ou dentro de um galpão, a primeira leitura pode levar dezenas de segundos ou
+nunca chegar — e nada disso pode impedir o registro da colheita.
+
+O formulário desenha um **mapa** com a posição e, em volta, um círculo do
+tamanho do raio de erro — que comunica a confiança da leitura melhor do que o
+número em metros: dá para ver se o talhão inteiro cabe dentro da incerteza.
+
+É **OpenStreetMap com Leaflet**, dentro de uma `WebView`. A alternativa seria
+`react-native-maps` com o Maps SDK do Google: o SDK móvel não é cobrado, mas
+exige projeto no Google Cloud, chave de API, cartão cadastrado na conta de
+faturamento e rebuild do APK. O Leaflet não pede nada disso — em troca de uma
+dependência, `react-native-webview`.
+
+**Os tiles vêm da rede.** Sem conexão o mapa não desenha, e a tela diz isso em
+vez de deixar um quadrado cinza. Por isso ele não substitui o acesso ao mapa do
+aparelho: um toque na coordenada — na tela de detalhe ou no botão **Ver no
+mapa** — abre a posição no aplicativo instalado, que aproveita as regiões que o
+usuário já tenha baixado offline.
+
+**Ao editar um apontamento que já tem posição, nada é capturado.** A tela mostra
+a coordenada gravada, indicando quando foi registrada, e só o botão
+**Atualizar** a substitui. Capturar ao abrir a edição trocaria o lugar da
+colheita pelo lugar onde alguém corrigiu um número.
+
+O prazo é imposto por `Promise.race` em `src/lib/location.ts`, porque o
+`getCurrentPositionAsync` do `expo-location` não aceita timeout: ele resolve
+quando conseguir.
+
+Junto do par de coordenadas vão a **precisão** (raio de erro em metros, que o
+GPS informa) e o **instante da leitura**. A precisão é o que separa uma posição
+que localiza o talhão de uma que só aponta a cidade; sem ela as duas entrariam
+no banco indistinguíveis.
+
+O formulário mostra a coordenada, a precisão e dois botões — **Atualizar**, que
+recaptura ali na hora, e **Remover**, que salva deliberadamente sem posição.
+A coordenada nunca é digitada: ela é sempre leitura do GPS, e portanto evidência
+de onde o registro foi gerado, não declaração de onde alguém diz que foi.
+
+**O aviso de descompasso de data** existe porque a data da colheita é escolhida
+pelo usuário e pode ser retroativa, enquanto a posição é sempre a de agora. Quem
+colhe de manhã e registra à noite, em casa, grava a coordenada da casa — e nada
+no dado denunciaria isso. Quando as duas datas diferem, a tela avisa antes de
+salvar, e o usuário decide entre recapturar, remover ou manter.
+
+### Anexos fotográficos
+
+O formulário de colheita permite fotografar a comprovação — ocorrência
+climática, praga na lavoura, nota fiscal de insumo — até **cinco fotos por
+apontamento**. A permissão de câmera é pedida no toque do botão, não na abertura
+da tela: o pedido faz sentido junto da ação que o justifica, e negá-lo não
+interrompe nada, porque o apontamento continua sendo salvo sem foto.
+
+A imagem é reduzida a 1280 px de largura e comprimida a 60% antes de ser
+guardada. A câmera de um celular comum entrega perto de 4 MB, resolução muito
+além do que comprova uma praga, e o custo apareceria duas vezes: no
+armazenamento do aparelho e no upload por rede móvel.
+
+O arquivo vai para o **diretório do aplicativo**, não para o cache — entre
+fotografar em campo e conseguir sinal podem passar dias, e o sistema esvazia o
+cache quando quer. Enquanto não subiu, aquele arquivo é a única cópia da
+comprovação.
+
+O envio é sempre pela fila, mesmo havendo rede, porque depende de o apontamento
+já existir no servidor. Ficando no mesmo recurso da fila, a foto só sobe depois
+do apontamento — e o id provisório (`local-…`) no caminho já foi trocado pelo
+real. A retentativa com espera crescente, que a imagem exige mais que o JSON por
+subir em rede instável, vem de graça por estar na fila.
+
+**O arquivo só é apagado depois do aceite do servidor.** Apagá-lo antes —
+ao enfileirar, ou ao primeiro envio sem esperar resposta — destruiria a única
+cópia de algo que ainda pode precisar ser reenviado. Descartar o item na tela de
+Sincronização também apaga o arquivo: é a decisão de nunca enviar aquela foto.
+
+O upload carrega um `clientId` gerado no aparelho antes do primeiro envio. É o
+que o torna seguro para repetir: se a resposta se perder na rede depois de o
+servidor já ter gravado, a tentativa seguinte chega com a mesma chave e recebe o
+anexo existente de volta, com **200** no lugar de 201, em vez de criar outro.
+
 ## Como o offline funciona
 
 Três peças, em `src/lib`:
@@ -140,7 +237,28 @@ O tratamento de erro segue essa fronteira:
 | Sem rede               | Interrompe o lote inteiro — não há o que tentar em nenhum recurso                                                              |
 | 401 / 403              | Interrompe o lote inteiro; o item continua _pendente_, porque o problema é a credencial, não o dado                            |
 | 5xx ou erro inesperado | Bloqueia **só aquele recurso**, com espera exponencial (30 s → 30 min). Após 5 tentativas o item passa a exigir reenvio manual |
+| 409                    | Alteração concorrente: alguém editou o mesmo registro antes. Ver abaixo                                                        |
 | 4xx                    | O item é inválido (plano apagado, dado recusado): marca como _recusado_ e pula o resto daquele recurso, que dependia dele      |
+
+### Conflito: quando duas pessoas editam o mesmo registro
+
+Um 409 não é um erro do dado — é uma corrida perdida. Por isso ele tem estado
+próprio na fila (`conflict`, ao lado de `pending` e `failed`) e tratamento
+diferente de um 4xx comum: **o resto do recurso continua sendo despachado**,
+porque o plano existe e está mais novo, então um apontamento na fila
+provavelmente ainda se aplica.
+
+A versão do servidor vem no corpo do 409 (campo `current`) e substitui o dado
+local; a tela de Sincronização mostra o item com o selo **"Conflito"** e
+explica que a versão de quem editou antes já está em tela. Reenviar não é
+oferecido: o item carrega a versão antiga e seria recusado de novo — o caminho
+é descartar e refazer, se ainda fizer sentido.
+
+Para o servidor conseguir detectar a corrida, a edição envia em
+`baseUpdatedAt` a **versão que o usuário tinha em mãos ao abrir o formulário**,
+guardada no item da fila. Não serve o instante da edição: um registro feito
+offline chega ao servidor sempre com carimbo mais recente que o do banco, então
+venceria toda disputa e o conflito nunca apareceria.
 
 Quando um plano criado offline é finalmente aceito, a API devolve o id real e
 a fila **reescreve** o id provisório em tudo que ainda aponta para ele —

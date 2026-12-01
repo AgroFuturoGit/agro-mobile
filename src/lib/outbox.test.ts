@@ -1,12 +1,19 @@
 import { ApiError, apiRequest, OfflineError } from "@/lib/api";
 import {
+  type Attachment,
+  discardAttachmentFile,
+  uploadAttachment,
+} from "@/lib/attachments";
+import {
   clearOutbox,
+  discardEntry,
   enqueue,
   flushOutbox,
   getOutbox,
   MAX_SERVER_ATTEMPTS,
   type OutboxEntry,
   retryEntry,
+  setConflictReconciler,
   streamKeyOf,
 } from "@/lib/outbox";
 
@@ -17,6 +24,14 @@ jest.mock("@/lib/api", () => {
 
 // A fila decide se envia agora consultando a conectividade. Nos testes ela é
 // fixada em "online" — quem controla o resultado é o mock do `apiRequest`.
+// O upload de anexo é nativo (`expo-file-system`), inexistente sob o Jest.
+// O que se verifica aqui é o contrato da fila com ele: quando chama, e quando
+// manda apagar o arquivo.
+jest.mock("@/lib/attachments", () => ({
+  uploadAttachment: jest.fn(),
+  discardAttachmentFile: jest.fn(),
+}));
+
 jest.mock("@/lib/net", () => ({
   getConnectivity: () => ({
     isConnected: true,
@@ -27,6 +42,12 @@ jest.mock("@/lib/net", () => ({
 }));
 
 const mockedRequest = apiRequest as jest.MockedFunction<typeof apiRequest>;
+const mockedUpload = uploadAttachment as jest.MockedFunction<
+  typeof uploadAttachment
+>;
+const mockedDiscard = discardAttachmentFile as jest.MockedFunction<
+  typeof discardAttachmentFile
+>;
 
 type QueueInput = Parameters<typeof enqueue>[0];
 
@@ -79,8 +100,13 @@ function calledPaths(): string[] {
 }
 
 beforeEach(async () => {
-  mockedRequest.mockReset();
+  // Esvaziar a fila antes de zerar os mocks: `clearOutbox` apaga o arquivo de
+  // cada anexo pendente, e essas chamadas são da limpeza do teste anterior —
+  // não do teste que está começando.
   await clearOutbox();
+  mockedRequest.mockReset();
+  mockedUpload.mockReset();
+  mockedDiscard.mockReset();
 });
 
 describe("streamKeyOf", () => {
@@ -119,6 +145,7 @@ describe("flushOutbox", () => {
       outcome: "synced",
       sent: 2,
       failed: 0,
+      conflicted: 0,
       remaining: 0,
     });
     expect(getOutbox()).toHaveLength(0);
@@ -356,5 +383,270 @@ describe("backoff e teto de tentativas", () => {
 
     await flushOutbox();
     expect(mockedRequest).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("conflito (409)", () => {
+  /** Resposta do backend: `ConflictApiError`, com a versão do servidor. */
+  function conflito(current: unknown) {
+    return new ApiError(409, "Alterado por outro usuário.", {
+      status: 409,
+      message: "Alterado por outro usuário.",
+      path: "/production-plans/plan-1",
+      timestamp: "2026-09-09T12:00:00",
+      current,
+    });
+  }
+
+  afterEach(() => {
+    setConflictReconciler(null);
+  });
+
+  it("marca como conflito em vez de recusado, para separar de um dado inválido", async () => {
+    mockedRequest.mockRejectedValueOnce(conflito({ id: "plan-1" }));
+
+    await enqueue(planUpdate("plan-1"));
+    const result = await flushOutbox();
+
+    expect(result.conflicted).toBe(1);
+    expect(result.failed).toBe(0);
+    expect(byLabel("Editar plano")?.status).toBe("conflict");
+  });
+
+  it("não volta a despachar o item conflitado", async () => {
+    mockedRequest.mockRejectedValueOnce(conflito({ id: "plan-1" }));
+
+    await enqueue(planUpdate("plan-1"));
+    await flushOutbox();
+
+    mockedRequest.mockClear();
+    const segundo = await flushOutbox();
+
+    expect(mockedRequest).not.toHaveBeenCalled();
+    expect(segundo.sent).toBe(0);
+  });
+
+  it("entrega a versão do servidor ao reconciliador", async () => {
+    const servidor = { id: "plan-1", plantedArea: 9, updatedAt: "2026-09-09T10:00:00" };
+    const reconciliador = jest.fn().mockResolvedValue(undefined);
+    setConflictReconciler(reconciliador);
+
+    mockedRequest.mockRejectedValueOnce(conflito(servidor));
+
+    await enqueue(planUpdate("plan-1"));
+    await flushOutbox();
+
+    expect(reconciliador).toHaveBeenCalledTimes(1);
+    expect(reconciliador.mock.calls[0][1]).toEqual(servidor);
+  });
+
+  it("segue despachando o resto do plano, porque o recurso existe e está mais novo", async () => {
+    // Um 4xx comum aborta o restante do recurso; um 409 não deve.
+    mockedRequest
+      .mockRejectedValueOnce(conflito({ id: "plan-1" }))
+      .mockResolvedValueOnce({ id: "exec-1" });
+
+    await enqueue(planUpdate("plan-1"));
+    await enqueue(executionCreate("plan-1", "apontamento"));
+
+    const result = await flushOutbox();
+
+    expect(result.conflicted).toBe(1);
+    expect(result.sent).toBe(1);
+    expect(byLabel("apontamento")).toBeUndefined();
+  });
+
+  it("continua tratando os demais 4xx como recusa, abortando o recurso", async () => {
+    mockedRequest.mockRejectedValueOnce(
+      new ApiError(400, "Dado inválido.", null),
+    );
+
+    await enqueue(planUpdate("plan-1"));
+    await enqueue(executionCreate("plan-1", "apontamento"));
+
+    const result = await flushOutbox();
+
+    expect(result.failed).toBe(1);
+    expect(result.conflicted).toBe(0);
+    expect(byLabel("Editar plano")?.status).toBe("failed");
+    expect(byLabel("apontamento")?.status).toBe("pending");
+  });
+
+  it("não quebra o despacho quando o reconciliador falha", async () => {
+    setConflictReconciler(() => Promise.reject(new Error("cache indisponível")));
+    mockedRequest.mockRejectedValueOnce(conflito({ id: "plan-1" }));
+
+    await enqueue(planUpdate("plan-1"));
+
+    await expect(flushOutbox()).resolves.toMatchObject({ conflicted: 1 });
+    expect(byLabel("Editar plano")?.status).toBe("conflict");
+  });
+
+  it("preserva a versão-base gravada no item, que é o que o servidor compara", async () => {
+    const entry = await enqueue({
+      ...planUpdate("plan-1"),
+      baseUpdatedAt: "2026-09-01T08:00:00",
+    });
+
+    expect(entry.baseUpdatedAt).toBe("2026-09-01T08:00:00");
+  });
+});
+
+describe("anexos fotográficos na fila", () => {
+  const foto: Attachment = {
+    clientId: "11111111-1111-4111-8111-111111111111",
+    uri: "file:///doc/attachments/foto.jpg",
+    filename: "foto.jpg",
+    mimeType: "image/jpeg",
+    sizeBytes: 204800,
+    capturedAt: "2026-10-07T12:00:00.000Z",
+  };
+
+  function anexo(executionId: string, planId = "plan-1"): QueueInput {
+    return {
+      kind: "attachment.upload",
+      method: "POST",
+      path: `/production-executions/${executionId}/attachments?clientId=${foto.clientId}`,
+      label: "Foto do apontamento",
+      upload: foto,
+      meta: { planId, executionId },
+      invalidates: [`executions:plan:${planId}`],
+    };
+  }
+
+  it("sobe a imagem pelo upload nativo, fora do caminho JSON", async () => {
+    mockedUpload.mockResolvedValue({ id: "att-1" });
+
+    await enqueue(anexo("exec-1"));
+    await flushOutbox();
+
+    expect(mockedUpload).toHaveBeenCalledTimes(1);
+    expect(mockedRequest).not.toHaveBeenCalled();
+  });
+
+  it("apaga o arquivo do aparelho só depois do aceite do servidor", async () => {
+    mockedUpload.mockResolvedValue({ id: "att-1" });
+
+    await enqueue(anexo("exec-1"));
+    await flushOutbox();
+
+    expect(mockedDiscard).toHaveBeenCalledWith(foto.uri);
+    expect(getOutbox()).toHaveLength(0);
+  });
+
+  it("preserva o arquivo quando o envio falha, para a retentativa", async () => {
+    mockedUpload.mockRejectedValue(new OfflineError("rede caiu"));
+
+    await enqueue(anexo("exec-1"));
+    await flushOutbox();
+
+    expect(mockedDiscard).not.toHaveBeenCalled();
+    expect(getOutbox()).toHaveLength(1);
+  });
+
+  it("preserva o arquivo quando o servidor recusa com 5xx", async () => {
+    mockedUpload.mockRejectedValue(new ApiError(500, "falha interna", null));
+
+    await enqueue(anexo("exec-1"));
+    await flushOutbox();
+
+    expect(mockedDiscard).not.toHaveBeenCalled();
+    expect(byLabel("Foto do apontamento")).toBeDefined();
+  });
+
+  it("descartar o item apaga a foto que nunca mais será enviada", async () => {
+    const entry = await enqueue(anexo("exec-1"));
+
+    await discardEntry(entry.id);
+
+    expect(mockedDiscard).toHaveBeenCalledWith(foto.uri);
+    expect(getOutbox()).toHaveLength(0);
+  });
+
+  it("troca o id provisório do apontamento pelo real antes de subir a foto", async () => {
+    // O caso de campo: apontamento criado sem sinal, foto anexada nele, e os
+    // dois subindo juntos quando a rede volta. Sem o remap, a foto bateria
+    // num `local-...` que o servidor não conhece.
+    mockedRequest.mockResolvedValue({ id: "exec-real" });
+    mockedUpload.mockResolvedValue({ id: "att-1" });
+
+    await enqueue({
+      id: "local-exec-1",
+      kind: "execution.create",
+      method: "POST",
+      path: "/production-plans/plan-1/executions",
+      body: { actualYield: 10, harvestDate: "2026-10-07" },
+      label: "Apontamento offline",
+      meta: { planId: "plan-1" },
+      invalidates: ["executions:plan:plan-1"],
+    });
+    await enqueue(anexo("local-exec-1"));
+
+    await flushOutbox();
+
+    const caminho = mockedUpload.mock.calls[0]?.[1];
+    expect(caminho).toContain("/production-executions/exec-real/attachments");
+    expect(caminho).not.toContain("local-exec-1");
+  });
+
+  it("mantém a foto no mesmo recurso do apontamento, para subir depois dele", async () => {
+    const execucao = await enqueue(executionCreate("plan-1"));
+    const foto1 = await enqueue(anexo("exec-1", "plan-1"));
+
+    expect(streamKeyOf(foto1)).toBe(streamKeyOf(execucao));
+  });
+});
+
+describe("concorrência e ordem no despacho", () => {
+  it("duas sincronizações simultâneas despacham o item uma vez só", async () => {
+    // O caso real: o login com fila pendente dispara `sync()` no mesmo instante
+    // em que a sincronização automática já começou. A trava anterior era um
+    // booleano atribuído depois de um `await`, e as duas chamadas passavam.
+    mockedRequest.mockResolvedValue({ id: "exec-1" });
+    await enqueue(executionCreate("plan-1", "ap concorrente"));
+
+    const [a, b] = await Promise.all([flushOutbox(), flushOutbox()]);
+
+    expect(mockedRequest).toHaveBeenCalledTimes(1);
+    // A segunda chamada recebe o resultado real da primeira, não um "ocupado".
+    expect(b).toEqual(a);
+    expect(getOutbox()).toHaveLength(0);
+  });
+
+  it("item em espera segura o resto do seu plano, e não só a si mesmo", async () => {
+    // Antes, o filtro de backoff vinha antes do agrupamento: o `create` em
+    // espera saía da rodada e o `update` seguia sozinho para um id que o
+    // servidor não conhece.
+    mockedRequest.mockRejectedValueOnce(new ApiError(500, "indisponível", null));
+    await enqueue(planCreate("local-p1"));
+    await flushOutbox();
+
+    expect(byLabel("Novo plano")?.nextAttemptAt).toBeGreaterThan(Date.now());
+
+    mockedRequest.mockReset();
+    mockedRequest.mockResolvedValue({ id: "plan-real" });
+    await enqueue(planUpdate("local-p1"));
+
+    await flushOutbox();
+
+    // Nada do plano sobe enquanto o `create` dele está esperando.
+    expect(mockedRequest).not.toHaveBeenCalled();
+    expect(getOutbox()).toHaveLength(2);
+  });
+
+  it("a espera de um plano não atrasa outro plano", async () => {
+    mockedRequest.mockRejectedValueOnce(new ApiError(500, "indisponível", null));
+    await enqueue(executionCreate("plan-a", "ap do A"));
+    await flushOutbox();
+
+    mockedRequest.mockReset();
+    mockedRequest.mockResolvedValue({ id: "exec-b" });
+    await enqueue(executionCreate("plan-b", "ap do B"));
+
+    await flushOutbox();
+
+    expect(calledPaths()).toEqual(["/production-plans/plan-b/executions"]);
+    expect(byLabel("ap do B")).toBeUndefined();
+    expect(byLabel("ap do A")).toBeDefined();
   });
 });
