@@ -1,3 +1,4 @@
+import { cropMeasures, type MeasurementUnit } from "@/domain/catalog";
 import { apiRequest } from "@/lib/api";
 import type { Attachment } from "@/lib/attachments";
 import { CacheKeys, readCache, writeCache } from "@/lib/cache";
@@ -18,6 +19,9 @@ export type PlanCrop = {
   id: string;
   name: string;
   variety: string;
+  unit: MeasurementUnit | null;
+  unitWeightKg: number;
+  expectedProductivity: number | null;
 };
 
 export type PlanHarvest = {
@@ -32,6 +36,9 @@ export type ProductionPlan = {
   crop: PlanCrop | null;
   harvest: PlanHarvest | null;
   plantedArea: number;
+  /** Produtividade em kg/ha, copiada da cultura quando o plano nasce. */
+  expectedProductivity: number;
+  /** Meta do plano em kg: área × produtividade. Derivada, o backend não a grava. */
   expectedYield: number;
   plannedPlantingDate: string | null;
   createdAt: string | null;
@@ -44,11 +51,18 @@ export type ProductionPlan = {
   pending: PendingState;
 };
 
+export type ExecutionStatus = "PENDING" | "VALIDATED" | "REJECTED";
+
 export type ProductionExecution = {
   id: string;
   productionPlanId: string;
+  /** Quantidade na unidade da cultura (kg, sacas, caixas…). */
   actualYield: number;
+  /** A mesma quantidade em kg — é o que entra no previsto × realizado. */
+  actualYieldKg: number;
   harvestDate: string | null;
+  /** Revisão do técnico no web. Nulo enquanto o registro só existe no aparelho. */
+  status: ExecutionStatus | null;
   /**
    * Onde o apontamento foi feito. Ausente quando o GPS não respondeu, estava
    * desligado ou teve a permissão negada — nada disso impede o registro.
@@ -75,22 +89,24 @@ export type ProductionComparison = {
 
 // ----- Payloads -----
 
+// O backend não recebe a meta na criação: ele copia a produtividade da cultura
+// para o plano. Só a edição pode ajustá-la.
 export type ProductionPlanCreatePayload = {
   harvestId: string;
   cropId: string;
   plantedArea: number;
-  expectedYield: number;
   plannedPlantingDate?: string | null;
 };
 
 export type ProductionPlanUpdatePayload = {
   plantedArea: number;
-  expectedYield: number;
+  expectedProductivity: number;
   plannedPlantingDate?: string | null;
 };
 
 export type ProductionExecutionWritePayload = {
   actualYield: number;
+  actualYieldKg: number;
   harvestDate: string;
   /**
    * Capturadas no momento em que o usuário salvou. Vão no corpo da requisição
@@ -108,12 +124,21 @@ export type ProductionExecutionWritePayload = {
 
 // ----- Respostas da API -----
 //
-// `plantedArea`, `expectedYield` etc. são BigDecimal no backend e podem
+// `plantedArea`, `expectedProductivity` etc. são BigDecimal no backend e podem
 // chegar como string — o `num()` normaliza (mesma decisão do front web).
 
-type PlanApiResponse = {
+type CropApiShape = {
   id: string;
-  crop: { id: string; name: string; variety: string } | null;
+  name: string;
+  variety: string;
+  unit?: MeasurementUnit | null;
+  unitWeightKg?: number | string | null;
+  expectedProductivity?: number | string | null;
+};
+
+export type PlanApiResponse = {
+  id: string;
+  crop: CropApiShape | null;
   harvest: {
     id: string;
     label: string;
@@ -121,17 +146,25 @@ type PlanApiResponse = {
     endDate: string | null;
   } | null;
   plantedArea: number | string;
-  expectedYield: number | string;
+  expectedProductivity?: number | string | null;
+  /** Só em respostas antigas, de antes de a meta virar área × produtividade. */
+  expectedYield?: number | string | null;
   plannedPlantingDate: string | null;
   createdAt: string | null;
   updatedAt: string | null;
 };
 
-type ExecutionApiResponse = {
+// Os nomes antigos (`actualYield`, `harvestDate`) ficam como alternativa para
+// ler o que estiver em cache de antes da mudança do backend.
+export type ExecutionApiResponse = {
   id: string;
   productionPlanId: string;
-  actualYield: number | string;
-  harvestDate: string | null;
+  quantity?: number | string | null;
+  quantityKg?: number | string | null;
+  harvestedAt?: string | null;
+  status?: ExecutionStatus | null;
+  actualYield?: number | string;
+  harvestDate?: string | null;
   latitude: number | string | null;
   longitude: number | string | null;
   locationAccuracy: number | string | null;
@@ -164,12 +197,33 @@ function num(value: number | string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function mapPlan(raw: PlanApiResponse): ProductionPlan {
+function mapCrop(raw: CropApiShape | null): PlanCrop | null {
+  if (!raw) return null;
   return {
     id: raw.id,
-    crop: raw.crop
-      ? { id: raw.crop.id, name: raw.crop.name, variety: raw.crop.variety }
-      : null,
+    name: raw.name,
+    variety: raw.variety,
+    ...cropMeasures(raw),
+  };
+}
+
+/** Meta em kg. Zero quando falta a produtividade — melhor que inventar uma. */
+export function expectedYieldOf(
+  plantedArea: number,
+  expectedProductivity: number,
+): number {
+  return plantedArea * expectedProductivity;
+}
+
+export function mapPlan(raw: PlanApiResponse): ProductionPlan {
+  const crop = mapCrop(raw.crop);
+  const plantedArea = num(raw.plantedArea);
+  const expectedProductivity = num(
+    raw.expectedProductivity ?? crop?.expectedProductivity,
+  );
+  return {
+    id: raw.id,
+    crop,
     harvest: raw.harvest
       ? {
           id: raw.harvest.id,
@@ -178,8 +232,12 @@ function mapPlan(raw: PlanApiResponse): ProductionPlan {
           endDate: raw.harvest.endDate ?? null,
         }
       : null,
-    plantedArea: num(raw.plantedArea),
-    expectedYield: num(raw.expectedYield),
+    plantedArea,
+    expectedProductivity,
+    expectedYield:
+      raw.expectedYield != null
+        ? num(raw.expectedYield)
+        : expectedYieldOf(plantedArea, expectedProductivity),
     plannedPlantingDate: raw.plannedPlantingDate ?? null,
     createdAt: raw.createdAt ?? null,
     updatedAt: raw.updatedAt ?? null,
@@ -187,12 +245,14 @@ function mapPlan(raw: PlanApiResponse): ProductionPlan {
   };
 }
 
-function mapExecution(raw: ExecutionApiResponse): ProductionExecution {
+export function mapExecution(raw: ExecutionApiResponse): ProductionExecution {
   return {
     id: raw.id,
     productionPlanId: raw.productionPlanId,
-    actualYield: num(raw.actualYield),
-    harvestDate: raw.harvestDate ?? null,
+    actualYield: num(raw.quantity ?? raw.actualYield),
+    actualYieldKg: num(raw.quantityKg ?? raw.quantity ?? raw.actualYield),
+    harvestDate: raw.harvestedAt ?? raw.harvestDate ?? null,
+    status: raw.status ?? null,
     latitude: optionalNum(raw.latitude),
     longitude: optionalNum(raw.longitude),
     locationAccuracy: optionalNum(raw.locationAccuracy),
@@ -248,6 +308,21 @@ export function fetchProductionComparison(
   ).then(mapComparison);
 }
 
+/**
+ * Corpo no contrato atual do backend: `quantity` na unidade da cultura,
+ * `quantityKg` para o previsto × realizado e `harvestedAt`. Mandar os nomes
+ * antigos (`actualYield`, `harvestDate`) dá 400.
+ */
+function executionBody(payload: ProductionExecutionWritePayload) {
+  const { actualYield, actualYieldKg, harvestDate, ...location } = payload;
+  return {
+    quantity: actualYield,
+    quantityKg: Number(actualYieldKg.toFixed(2)),
+    harvestedAt: harvestDate,
+    ...location,
+  };
+}
+
 // ----- Mutações (online agora, ou fila offline) -----
 
 export function createProductionPlan(
@@ -262,7 +337,11 @@ export function createProductionPlan(
     crop: display.crop,
     harvest: display.harvest,
     plantedArea: payload.plantedArea,
-    expectedYield: payload.expectedYield,
+    expectedProductivity: display.crop?.expectedProductivity ?? 0,
+    expectedYield: expectedYieldOf(
+      payload.plantedArea,
+      display.crop?.expectedProductivity ?? 0,
+    ),
     plannedPlantingDate: payload.plannedPlantingDate ?? null,
     createdAt: null,
     updatedAt: null,
@@ -297,7 +376,11 @@ export function updateProductionPlan(
   const snapshot: ProductionPlan = {
     ...plan,
     plantedArea: payload.plantedArea,
-    expectedYield: payload.expectedYield,
+    expectedProductivity: payload.expectedProductivity,
+    expectedYield: expectedYieldOf(
+      payload.plantedArea,
+      payload.expectedProductivity,
+    ),
     plannedPlantingDate: payload.plannedPlantingDate ?? null,
     pending: "update",
   };
@@ -355,7 +438,9 @@ export function createProductionExecution(
     id: localId,
     productionPlanId: planId,
     actualYield: payload.actualYield,
+    actualYieldKg: payload.actualYieldKg,
     harvestDate: payload.harvestDate,
+    status: null,
     latitude: payload.latitude ?? null,
     longitude: payload.longitude ?? null,
     locationAccuracy: payload.locationAccuracy ?? null,
@@ -369,15 +454,15 @@ export function createProductionExecution(
     request: () =>
       apiRequest<ExecutionApiResponse>(
         `/production-plans/${planId}/executions`,
-        { method: "POST", body: payload },
+        { method: "POST", body: executionBody(payload) },
       ).then(mapExecution),
     queue: {
       id: localId,
       kind: "execution.create",
       method: "POST",
       path: `/production-plans/${planId}/executions`,
-      body: payload,
-      label: `Apontamento de ${formatDate(payload.harvestDate)} — ${formatNumber(payload.actualYield)}`,
+      body: executionBody(payload),
+      label: `Colheita de ${formatDate(payload.harvestDate)} — ${formatNumber(payload.actualYieldKg)} kg`,
       snapshot,
       meta: { planId },
       invalidates: [CacheKeys.executions(planId), CacheKeys.comparison(planId)],
@@ -394,6 +479,7 @@ export function updateProductionExecution(
   const snapshot: ProductionExecution = {
     ...execution,
     actualYield: payload.actualYield,
+    actualYieldKg: payload.actualYieldKg,
     harvestDate: payload.harvestDate,
     // Espelha a regra do backend: apagar é explícito, recapturar substitui a
     // leitura inteira, e não mandar nada preserva o que já estava lá.
@@ -412,7 +498,10 @@ export function updateProductionExecution(
     pending: "update",
   };
 
-  const body = { ...payload, baseUpdatedAt: execution.updatedAt };
+  const body = {
+    ...executionBody(payload),
+    baseUpdatedAt: execution.updatedAt,
+  };
 
   return mutate<ProductionExecution>({
     request: () =>
@@ -426,7 +515,7 @@ export function updateProductionExecution(
       path: `/production-executions/${execution.id}`,
       body,
       baseUpdatedAt: execution.updatedAt,
-      label: `Editar apontamento de ${formatDate(payload.harvestDate)}`,
+      label: `Editar colheita de ${formatDate(payload.harvestDate)} — ${formatNumber(payload.actualYieldKg)} kg`,
       snapshot,
       meta: { planId, executionId: execution.id },
       invalidates: [CacheKeys.executions(planId), CacheKeys.comparison(planId)],
@@ -448,7 +537,7 @@ export function deleteProductionExecution(
       kind: "execution.delete",
       method: "DELETE",
       path: `/production-executions/${execution.id}`,
-      label: `Excluir apontamento de ${formatDate(execution.harvestDate)}`,
+      label: `Excluir colheita de ${formatDate(execution.harvestDate)} — ${formatNumber(execution.actualYieldKg)} kg`,
       meta: { planId, executionId: execution.id },
       invalidates: [CacheKeys.executions(planId), CacheKeys.comparison(planId)],
     },
@@ -472,7 +561,7 @@ export async function enqueueExecutionAttachments(
       kind: "attachment.upload",
       method: "POST",
       path: `/production-executions/${executionId}/attachments?clientId=${attachment.clientId}`,
-      label: `Foto do apontamento de ${formatDate(harvestDate)}`,
+      label: `Foto da colheita de ${formatDate(harvestDate)}`,
       upload: attachment,
       meta: { planId, executionId },
       invalidates: [CacheKeys.executions(planId)],
@@ -558,10 +647,11 @@ export function computeComparison(
   plan: ProductionPlan,
   executions: ProductionExecution[],
 ): ProductionComparison {
-  const totalActualYield = executions.reduce(
-    (total, execution) => total + execution.actualYield,
-    0,
-  );
+  // Em kg, como a meta. Colheita rejeitada pelo técnico não conta, igual ao
+  // `/comparison` do servidor.
+  const totalActualYield = executions
+    .filter((execution) => execution.status !== "REJECTED")
+    .reduce((total, execution) => total + execution.actualYieldKg, 0);
 
   const expectedYield = plan.expectedYield;
   const difference = totalActualYield - expectedYield;

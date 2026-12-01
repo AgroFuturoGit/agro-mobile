@@ -2,8 +2,12 @@ import {
   canReceiveExecutions,
   computeComparison,
   createProductionExecution,
+  type ExecutionApiResponse,
+  mapExecution,
+  mapPlan,
   overlayExecutions,
   overlayPlans,
+  type PlanApiResponse,
   type ProductionExecution,
   type ProductionPlan,
   updateProductionExecution,
@@ -17,9 +21,17 @@ function plan(
 ): ProductionPlan {
   return {
     id,
-    crop: { id: "c1", name: "Milho", variety: "BR 106" },
+    crop: {
+      id: "c1",
+      name: "Milho",
+      variety: "BR 106",
+      unit: "KG",
+      unitWeightKg: 1,
+      expectedProductivity: 50,
+    },
     harvest: { id: "h1", label: "Safra 2026", startDate: null, endDate: null },
     plantedArea: 2,
+    expectedProductivity: 50,
     expectedYield: 100,
     updatedAt: null,
     plannedPlantingDate: "2026-03-01",
@@ -37,7 +49,9 @@ function execution(
     id,
     productionPlanId: "plan-1",
     actualYield: 30,
+    actualYieldKg: overrides.actualYieldKg ?? overrides.actualYield ?? 30,
     harvestDate: "2026-08-01",
+    status: null,
     latitude: null,
     longitude: null,
     locationAccuracy: null,
@@ -91,13 +105,7 @@ describe("overlayPlans", () => {
     const result = overlayPlans(
       "prod-1",
       [plan("plan-1")],
-      [
-        entry(
-          "plan.update",
-          { farmerId: "prod-1", planId: "plan-1" },
-          edited,
-        ),
-      ],
+      [entry("plan.update", { farmerId: "prod-1", planId: "plan-1" }, edited)],
     );
 
     expect(result).toHaveLength(1);
@@ -254,6 +262,26 @@ describe("computeComparison", () => {
     expect(result.difference).toBe(-100);
   });
 
+  it("soma em kg, não na unidade da cultura", () => {
+    // 2 sacas de 60 kg contra uma meta de 100 kg.
+    const result = computeComparison(plan("plan-1", { expectedYield: 100 }), [
+      execution("a", { actualYield: 2, actualYieldKg: 120 }),
+    ]);
+
+    expect(result.totalActualYield).toBe(120);
+    expect(result.difference).toBe(20);
+  });
+
+  it("deixa de fora a colheita recusada pelo técnico, como o servidor", () => {
+    const result = computeComparison(plan("plan-1", { expectedYield: 100 }), [
+      execution("a", { actualYield: 40, status: "VALIDATED" }),
+      execution("b", { actualYield: 25, status: "REJECTED" }),
+      execution("c", { actualYield: 10, status: "PENDING" }),
+    ]);
+
+    expect(result.totalActualYield).toBe(50);
+  });
+
   it("não divide por zero quando o previsto é zero", () => {
     const result = computeComparison(plan("plan-1", { expectedYield: 0 }), [
       execution("a", { actualYield: 10 }),
@@ -284,7 +312,11 @@ jest.mock("@/lib/mutate", () => ({
 }));
 
 jest.mock("@/lib/net", () => ({
-  getConnectivity: () => ({ isConnected: false, isInternetReachable: false, type: "none" }),
+  getConnectivity: () => ({
+    isConnected: false,
+    isInternetReachable: false,
+    type: "none",
+  }),
   isProbablyOnline: () => false,
 }));
 
@@ -317,6 +349,7 @@ describe("payload do apontamento", () => {
     it("leva as coordenadas, a precisão e o instante da leitura", async () => {
       await createProductionExecution("plan-1", {
         actualYield: 30,
+        actualYieldKg: 30,
         harvestDate: "2026-09-17",
         latitude: -9.7521,
         longitude: -36.6612,
@@ -325,7 +358,7 @@ describe("payload do apontamento", () => {
       });
 
       expect(corpoEnfileirado()).toMatchObject({
-        actualYield: 30,
+        quantity: 30,
         latitude: -9.7521,
         longitude: -36.6612,
         locationAccuracy: 8,
@@ -336,20 +369,55 @@ describe("payload do apontamento", () => {
     it("é aceito sem dados geográficos, com os campos nulos", async () => {
       await createProductionExecution("plan-1", {
         actualYield: 30,
+        actualYieldKg: 30,
         harvestDate: "2026-09-17",
         latitude: null,
         longitude: null,
       });
 
       const corpo = corpoEnfileirado();
-      expect(corpo.actualYield).toBe(30);
+      expect(corpo.quantity).toBe(30);
       expect(corpo.latitude).toBeNull();
       expect(corpo.longitude).toBeNull();
+    });
+
+    /**
+     * O backend trocou `actualYield`/`harvestDate` por `quantity`, `quantityKg`
+     * e `harvestedAt`; com os nomes antigos a colheita volta 400 e, offline,
+     * vira item recusado na fila.
+     */
+    it("usa os nomes do contrato atual da API, e não os antigos", async () => {
+      await createProductionExecution("plan-1", {
+        actualYield: 2,
+        actualYieldKg: 120,
+        harvestDate: "2026-09-17",
+      });
+
+      const corpo = corpoEnfileirado();
+      expect(corpo).toMatchObject({
+        quantity: 2,
+        quantityKg: 120,
+        harvestedAt: "2026-09-17",
+      });
+      expect(corpo).not.toHaveProperty("actualYield");
+      expect(corpo).not.toHaveProperty("actualYieldKg");
+      expect(corpo).not.toHaveProperty("harvestDate");
+    });
+
+    it("arredonda o peso em kg para as duas casas que a API aceita", async () => {
+      await createProductionExecution("plan-1", {
+        actualYield: 1.3333,
+        actualYieldKg: 1.3333 * 60,
+        harvestDate: "2026-09-17",
+      });
+
+      expect(corpoEnfileirado().quantityKg).toBe(80);
     });
 
     it("guarda a posição no snapshot, que é o que a tela mostra até sincronizar", async () => {
       await createProductionExecution("plan-1", {
         actualYield: 30,
+        actualYieldKg: 30,
         harvestDate: "2026-09-17",
         latitude: -9.7521,
         longitude: -36.6612,
@@ -373,6 +441,7 @@ describe("payload do apontamento", () => {
     it("preserva no snapshot a posição gravada quando a edição não traz outra", async () => {
       await updateProductionExecution(existente, {
         actualYield: 45,
+        actualYieldKg: 45,
         harvestDate: "2026-09-17",
       });
 
@@ -385,6 +454,7 @@ describe("payload do apontamento", () => {
     it("substitui a leitura inteira quando a edição traz posição nova", async () => {
       await updateProductionExecution(existente, {
         actualYield: 45,
+        actualYieldKg: 45,
         harvestDate: "2026-09-17",
         latitude: -9.8,
         longitude: -36.7,
@@ -398,9 +468,25 @@ describe("payload do apontamento", () => {
       expect(snapshot.locationRecordedAt).toBe("2026-09-17T14:00:00.000Z");
     });
 
+    it("manda a edição no contrato atual, com a versão para detectar conflito", async () => {
+      await updateProductionExecution(
+        { ...existente, updatedAt: "2026-09-10T09:00:00" },
+        { actualYield: 45, actualYieldKg: 45, harvestDate: "2026-09-17" },
+      );
+
+      expect(corpoEnfileirado()).toMatchObject({
+        quantity: 45,
+        quantityKg: 45,
+        harvestedAt: "2026-09-17",
+        baseUpdatedAt: "2026-09-10T09:00:00",
+      });
+      expect(corpoEnfileirado()).not.toHaveProperty("actualYield");
+    });
+
     it("apaga a posição inteira quando a edição pede clearLocation", async () => {
       await updateProductionExecution(existente, {
         actualYield: 45,
+        actualYieldKg: 45,
         harvestDate: "2026-09-17",
         clearLocation: true,
       });
@@ -410,6 +496,89 @@ describe("payload do apontamento", () => {
       expect(snapshot.longitude).toBeNull();
       expect(snapshot.locationAccuracy).toBeNull();
       expect(snapshot.locationRecordedAt).toBeNull();
+    });
+  });
+});
+
+describe("leitura da API", () => {
+  const planoDaApi: PlanApiResponse = {
+    id: "p1",
+    crop: {
+      id: "c1",
+      name: "Milho",
+      variety: "",
+      unit: "SACK",
+      unitWeightKg: "60.0000",
+      expectedProductivity: "70.0000",
+    },
+    harvest: null,
+    plantedArea: "50.00",
+    expectedProductivity: "70.0000",
+    plannedPlantingDate: null,
+    createdAt: null,
+    updatedAt: null,
+  };
+
+  /**
+   * O backend não grava mais a meta: devolve área e produtividade (kg/ha).
+   * Ler `expectedYield` da resposta dava zero em todo plano novo.
+   */
+  it("calcula a meta do plano como área × produtividade", () => {
+    const plano = mapPlan(planoDaApi);
+
+    expect(plano.expectedProductivity).toBe(70);
+    expect(plano.expectedYield).toBe(3500);
+    expect(plano.crop).toMatchObject({ unit: "SACK", unitWeightKg: 60 });
+  });
+
+  it("cai na produtividade da cultura quando o plano não traz a sua", () => {
+    const plano = mapPlan({ ...planoDaApi, expectedProductivity: null });
+
+    expect(plano.expectedYield).toBe(3500);
+  });
+
+  it("lê a colheita no contrato atual", () => {
+    const colheita = mapExecution({
+      id: "e1",
+      productionPlanId: "p1",
+      quantity: "2.00",
+      quantityKg: "120.00",
+      harvestedAt: "2026-11-30",
+      status: "PENDING",
+      latitude: null,
+      longitude: null,
+      locationAccuracy: null,
+      locationRecordedAt: null,
+      createdAt: null,
+      updatedAt: null,
+    });
+
+    expect(colheita).toMatchObject({
+      actualYield: 2,
+      actualYieldKg: 120,
+      harvestDate: "2026-11-30",
+      status: "PENDING",
+    });
+  });
+
+  it("ainda lê a colheita guardada em cache no formato antigo", () => {
+    const antiga = {
+      id: "e1",
+      productionPlanId: "p1",
+      actualYield: 30,
+      harvestDate: "2026-08-01",
+      latitude: null,
+      longitude: null,
+      locationAccuracy: null,
+      locationRecordedAt: null,
+      createdAt: null,
+      updatedAt: null,
+    } as ExecutionApiResponse;
+
+    expect(mapExecution(antiga)).toMatchObject({
+      actualYield: 30,
+      actualYieldKg: 30,
+      harvestDate: "2026-08-01",
     });
   });
 });

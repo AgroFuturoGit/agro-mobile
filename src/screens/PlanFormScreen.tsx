@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   KeyboardAvoidingView,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   View,
@@ -17,6 +18,7 @@ import {
   Text,
   TextInput,
 } from "react-native-paper";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { DateField } from "@/components/DateField";
 import { useSync } from "@/contexts/SyncContext";
@@ -29,18 +31,27 @@ import {
 } from "@/domain/catalog";
 import {
   createProductionPlan,
+  expectedYieldOf,
   updateProductionPlan,
 } from "@/domain/production";
 import { useCachedQuery } from "@/hooks/use-cached-query";
 import { ApiError, parseFieldErrors } from "@/lib/api";
 import { CacheKeys } from "@/lib/cache";
-import { formatDate, parseDateInput, parseDecimal } from "@/lib/format";
+import {
+  formatDate,
+  formatNumber,
+  parseDateInput,
+  parseDecimal,
+} from "@/lib/format";
 import type { RootStackParamList } from "@/navigation/types";
 import { brand, spacing } from "@/theme";
 
 type Props = NativeStackScreenProps<RootStackParamList, "PlanForm">;
 
 export function PlanFormScreen({ route, navigation }: Props) {
+  // Os formulários abrem em tela cheia, sem cabeçalho: sem a margem do
+  // sistema o título fica colado no relógio (MOB-24).
+  const insets = useSafeAreaInsets();
   const { farmerId, plan } = route.params;
   const { online } = useSync();
   const isEditing = plan !== undefined;
@@ -63,9 +74,6 @@ export function PlanFormScreen({ route, navigation }: Props) {
   const [plantedArea, setPlantedArea] = useState(
     plan ? String(plan.plantedArea).replace(".", ",") : "",
   );
-  const [expectedYield, setExpectedYield] = useState(
-    plan ? String(plan.expectedYield).replace(".", ",") : "",
-  );
   const [plantingDate, setPlantingDate] = useState(
     plan?.plannedPlantingDate ? formatDate(plan.plannedPlantingDate) : "",
   );
@@ -82,9 +90,25 @@ export function PlanFormScreen({ route, navigation }: Props) {
   const selectedHarvest =
     plan?.harvest ?? harvests.find((item) => item.id === harvestId) ?? null;
 
+  // A produtividade não se digita, como no web: na criação o backend copia a
+  // da cultura, e depois ela fica congelada no plano. A meta só acompanha a área.
+  const productivity = isEditing
+    ? plan.expectedProductivity
+    : (selectedCrop?.expectedProductivity ?? null);
+  // Sem produtividade o backend recusa o plano com 400 (BR-004).
+  const cropWithoutProductivity =
+    !isEditing && selectedCrop !== null && !(productivity && productivity > 0);
+
+  // Prévia da meta, para o agricultor ver o que o plano vai esperar dele.
+  const previewArea = parseDecimal(plantedArea);
+  const previewProductivity = productivity;
+  const previewGoal =
+    previewArea !== null && previewArea > 0 && previewProductivity
+      ? expectedYieldOf(previewArea, previewProductivity)
+      : null;
+
   async function handleSubmit() {
     const parsedArea = parseDecimal(plantedArea);
-    const parsedYield = parseDecimal(expectedYield);
     const parsedDate = plantingDate.trim()
       ? parseDateInput(plantingDate)
       : null;
@@ -95,8 +119,9 @@ export function PlanFormScreen({ route, navigation }: Props) {
     if (parsedArea === null || parsedArea <= 0) {
       nextErrors.plantedArea = "Informe a área plantada em hectares";
     }
-    if (parsedYield === null || parsedYield <= 0) {
-      nextErrors.expectedYield = "Informe a produção esperada";
+    if (cropWithoutProductivity) {
+      nextErrors.cropId =
+        "Esta cultura não tem produtividade cadastrada. Complete o cadastro dela no sistema web antes de criar o plano.";
     }
     if (plantingDate.trim() && !parsedDate) {
       nextErrors.plannedPlantingDate = "Use o formato dd/mm/aaaa";
@@ -114,7 +139,7 @@ export function PlanFormScreen({ route, navigation }: Props) {
       if (isEditing) {
         await updateProductionPlan(plan, farmerId, {
           plantedArea: parsedArea as number,
-          expectedYield: parsedYield as number,
+          expectedProductivity: plan.expectedProductivity,
           plannedPlantingDate: parsedDate,
         });
       } else {
@@ -124,7 +149,6 @@ export function PlanFormScreen({ route, navigation }: Props) {
             cropId: cropId as string,
             harvestId: harvestId as string,
             plantedArea: parsedArea as number,
-            expectedYield: parsedYield as number,
             plannedPlantingDate: parsedDate,
           },
           {
@@ -133,6 +157,9 @@ export function PlanFormScreen({ route, navigation }: Props) {
                   id: selectedCrop.id,
                   name: selectedCrop.name,
                   variety: selectedCrop.variety,
+                  unit: selectedCrop.unit,
+                  unitWeightKg: selectedCrop.unitWeightKg,
+                  expectedProductivity: selectedCrop.expectedProductivity,
                 }
               : null,
             harvest: selectedHarvest
@@ -168,7 +195,13 @@ export function PlanFormScreen({ route, navigation }: Props) {
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       <ScrollView
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[
+          styles.content,
+          {
+            paddingTop: spacing.xl + insets.top,
+            paddingBottom: spacing.xl + insets.bottom,
+          },
+        ]}
         keyboardShouldPersistTaps="handled"
       >
         <Text variant="titleMedium" style={styles.bold}>
@@ -193,27 +226,34 @@ export function PlanFormScreen({ route, navigation }: Props) {
         ) : null}
 
         <View>
-          <TextInput
-            label="Cultura"
-            value={selectedCrop ? cropLabel(selectedCrop) : ""}
-            mode="outlined"
-            editable={false}
-            placeholder="Escolha a cultura"
-            right={
-              !isEditing ? (
-                <TextInput.Icon
-                  icon="chevron-down"
-                  onPress={() => setPicker("crop")}
-                />
-              ) : undefined
-            }
-            onPressIn={!isEditing ? () => setPicker("crop") : undefined}
-            error={Boolean(errors.cropId)}
-            disabled={submitting}
-          />
+          {/* O campo inteiro abre a lista: `onPressIn` num TextInput não
+              editável não dispara no Android (MOB-25). */}
+          <Pressable
+            onPress={!isEditing ? () => setPicker("crop") : undefined}
+            disabled={isEditing || submitting}
+            accessibilityRole="button"
+            accessibilityLabel="Escolher a cultura"
+          >
+            <View pointerEvents="none">
+              <TextInput
+                label="Cultura"
+                value={selectedCrop ? cropLabel(selectedCrop) : ""}
+                mode="outlined"
+                editable={false}
+                placeholder="Escolha a cultura"
+                right={
+                  !isEditing ? (
+                    <TextInput.Icon icon="chevron-down" />
+                  ) : undefined
+                }
+                error={Boolean(errors.cropId)}
+                disabled={submitting}
+              />
+            </View>
+          </Pressable>
           {isEditing ? (
             <HelperText type="info" visible>
-              A API não permite trocar cultura ou safra de um plano existente.
+              Cultura e safra não mudam depois que o plano é criado.
             </HelperText>
           ) : errors.cropId ? (
             <HelperText type="error" visible>
@@ -224,24 +264,29 @@ export function PlanFormScreen({ route, navigation }: Props) {
 
         {!isEditing || plan?.harvest ? (
           <View>
-            <TextInput
-              label="Safra"
-              value={selectedHarvest?.label ?? ""}
-              mode="outlined"
-              editable={false}
-              placeholder="Escolha a safra"
-              right={
-                !isEditing ? (
-                  <TextInput.Icon
-                    icon="chevron-down"
-                    onPress={() => setPicker("harvest")}
-                  />
-                ) : undefined
-              }
-              onPressIn={!isEditing ? () => setPicker("harvest") : undefined}
-              error={Boolean(errors.harvestId)}
-              disabled={submitting}
-            />
+            <Pressable
+              onPress={!isEditing ? () => setPicker("harvest") : undefined}
+              disabled={isEditing || submitting}
+              accessibilityRole="button"
+              accessibilityLabel="Escolher a safra"
+            >
+              <View pointerEvents="none">
+                <TextInput
+                  label="Safra"
+                  value={selectedHarvest?.label ?? ""}
+                  mode="outlined"
+                  editable={false}
+                  placeholder="Escolha a safra"
+                  right={
+                    !isEditing ? (
+                      <TextInput.Icon icon="chevron-down" />
+                    ) : undefined
+                  }
+                  error={Boolean(errors.harvestId)}
+                  disabled={submitting}
+                />
+              </View>
+            </Pressable>
             {errors.harvestId ? (
               <HelperText type="error" visible>
                 {errors.harvestId}
@@ -268,22 +313,30 @@ export function PlanFormScreen({ route, navigation }: Props) {
           ) : null}
         </View>
 
-        <View>
-          <TextInput
-            label="Produção esperada"
-            value={expectedYield}
-            onChangeText={setExpectedYield}
-            mode="outlined"
-            keyboardType="decimal-pad"
-            placeholder="0,00"
-            error={Boolean(errors.expectedYield)}
-            disabled={submitting}
-          />
-          {errors.expectedYield ? (
-            <HelperText type="error" visible>
-              {errors.expectedYield}
-            </HelperText>
-          ) : null}
+        <View style={styles.goalBox}>
+          <Text variant="labelMedium" style={styles.muted}>
+            Meta de produção
+          </Text>
+          {previewGoal !== null ? (
+            <>
+              <Text variant="titleMedium" style={styles.goalValue}>
+                {formatNumber(previewGoal)} kg
+              </Text>
+              <Text variant="bodySmall" style={styles.muted}>
+                {formatNumber(previewArea ?? 0)} ha ×{" "}
+                {formatNumber(previewProductivity ?? 0)} kg/ha
+                {isEditing
+                  ? " (produtividade definida na criação do plano)"
+                  : " (produtividade da cultura)"}
+              </Text>
+            </>
+          ) : (
+            <Text variant="bodySmall" style={styles.muted}>
+              {cropWithoutProductivity
+                ? "Esta cultura não tem produtividade cadastrada no sistema web."
+                : "Calculada pela área plantada × produtividade da cultura."}
+            </Text>
+          )}
         </View>
 
         <View>
@@ -346,8 +399,8 @@ export function PlanFormScreen({ route, navigation }: Props) {
                   ))}
                   {crops.length === 0 ? (
                     <Text variant="bodySmall" style={styles.dialogEmpty}>
-                      Nenhuma cultura em cache. Conecte-se uma vez para baixar a
-                      lista.
+                      Nenhuma cultura disponível. Conecte-se à internet uma vez
+                      para baixar a lista.
                     </Text>
                   ) : null}
                 </RadioButton.Group>
@@ -368,8 +421,8 @@ export function PlanFormScreen({ route, navigation }: Props) {
                   ))}
                   {harvests.length === 0 ? (
                     <Text variant="bodySmall" style={styles.dialogEmpty}>
-                      Nenhuma safra em cache. Conecte-se uma vez para baixar a
-                      lista.
+                      Nenhuma safra disponível. Conecte-se à internet uma vez
+                      para baixar a lista.
                     </Text>
                   ) : null}
                 </RadioButton.Group>
@@ -403,6 +456,14 @@ const styles = StyleSheet.create({
     marginBottom: spacing.sm,
   },
   errorText: { color: brand.danger },
+  goalBox: {
+    backgroundColor: brand.primaryLight,
+    padding: spacing.md,
+    borderRadius: 10,
+    gap: 2,
+    marginTop: spacing.xs,
+  },
+  goalValue: { fontWeight: "700", color: brand.primary },
   actions: { flexDirection: "row", gap: spacing.sm, marginTop: spacing.lg },
   flex: { flex: 1 },
   dialogArea: { paddingHorizontal: 0, maxHeight: 360 },

@@ -137,7 +137,7 @@ export function isLocationFromAnotherDay(
  */
 export async function openInMaps(
   coordinates: Coordinates,
-  label = "Apontamento",
+  label = "Colheita",
 ): Promise<boolean> {
   const { latitude, longitude } = coordinates;
   const par = `${latitude},${longitude}`;

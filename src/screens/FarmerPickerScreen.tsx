@@ -123,7 +123,7 @@ export function FarmerPickerScreen({ navigation }: Props) {
                 ? "Ajuste a busca e tente de novo."
                 : user?.role === "TECHNICIAN"
                   ? "Nenhum agricultor foi atribuído a você. A vinculação é feita pelo gerente ou administrador no sistema web."
-                  : "Nenhum agricultor cadastrado até agora."
+                  : "O cadastro de agricultores é feito no sistema web, dentro de uma comunidade."
             }
           />
         }

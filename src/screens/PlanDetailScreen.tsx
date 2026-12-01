@@ -25,6 +25,7 @@ import { OfflineBanner } from "@/components/OfflineBanner";
 import { CacheHint, EmptyState, LoadingState } from "@/components/StateViews";
 import { useCanWrite } from "@/contexts/AuthContext";
 import { useSync } from "@/contexts/SyncContext";
+import { type MeasurementUnit, unitLabel } from "@/domain/catalog";
 import {
   canReceiveExecutions,
   computeComparison,
@@ -40,11 +41,7 @@ import {
 import { useCachedQuery } from "@/hooks/use-cached-query";
 import { ApiError } from "@/lib/api";
 import { CacheKeys } from "@/lib/cache";
-import {
-  formatDate,
-  formatDateTime,
-  formatNumber,
-} from "@/lib/format";
+import { formatDate, formatDateTime, formatNumber } from "@/lib/format";
 import {
   formatCoordinates,
   isLocationFromAnotherDay,
@@ -118,14 +115,14 @@ export function PlanDetailScreen({ route, navigation }: Props) {
       const result = await deleteProductionExecution(target);
       setToast(
         result.synced
-          ? "Apontamento excluído."
+          ? "Colheita excluída."
           : "Exclusão salva no aparelho — vai subir quando houver sinal.",
       );
     } catch (error) {
       setToast(
         error instanceof ApiError
           ? error.message
-          : "Não foi possível excluir o apontamento.",
+          : "Não foi possível excluir a colheita.",
       );
     }
   }, [pendingDelete]);
@@ -225,8 +222,8 @@ export function PlanDetailScreen({ route, navigation }: Props) {
                 value={`${formatNumber(plan.plantedArea)} ha`}
               />
               <Info
-                label="Produção esperada"
-                value={formatNumber(plan.expectedYield)}
+                label="Meta de produção"
+                value={`${formatNumber(plan.expectedYield)} kg`}
               />
               <Info
                 label="Plantio previsto"
@@ -286,16 +283,16 @@ export function PlanDetailScreen({ route, navigation }: Props) {
 
               <View style={styles.rowBetween}>
                 <Info
-                  label="Realizado"
-                  value={formatNumber(comparison.totalActualYield)}
+                  label="Colhido"
+                  value={`${formatNumber(comparison.totalActualYield)} kg`}
                 />
                 <Info
-                  label="Esperado"
-                  value={formatNumber(comparison.expectedYield)}
+                  label="Meta"
+                  value={`${formatNumber(comparison.expectedYield)} kg`}
                 />
                 <Info
                   label="Diferença"
-                  value={`${comparison.difference >= 0 ? "+" : ""}${formatNumber(comparison.difference)}`}
+                  value={`${comparison.difference >= 0 ? "+" : ""}${formatNumber(comparison.difference)} kg`}
                   tone={comparison.difference >= 0 ? "positive" : "negative"}
                 />
                 <Info
@@ -305,8 +302,8 @@ export function PlanDetailScreen({ route, navigation }: Props) {
               </View>
 
               <Text variant="bodySmall" style={styles.muted}>
-                Calculado no aparelho, incluindo apontamentos ainda não
-                enviados.
+                Inclui as colheitas guardadas no aparelho que ainda não foram
+                enviadas.
               </Text>
             </Card.Content>
           </Card>
@@ -314,7 +311,7 @@ export function PlanDetailScreen({ route, navigation }: Props) {
 
         <View style={styles.sectionHeader}>
           <Text variant="titleSmall" style={styles.bold}>
-            Apontamentos de colheita
+            Colheitas registradas
           </Text>
           <Text variant="bodySmall" style={styles.muted}>
             {executions.length}
@@ -336,15 +333,15 @@ export function PlanDetailScreen({ route, navigation }: Props) {
             </Card.Content>
           </Card>
         ) : executionsQuery.loading && executions.length === 0 ? (
-          <LoadingState label="Carregando apontamentos..." />
+          <LoadingState label="Carregando colheitas..." />
         ) : executions.length === 0 ? (
           <EmptyState
             icon="basket-outline"
             title="Nenhuma colheita registrada"
             description={
               canWrite
-                ? "Toque em Registrar colheita para lançar o primeiro apontamento."
-                : "Nada lançado neste plano até agora."
+                ? "Toque em Registrar colheita para lançar a primeira."
+                : "Nenhuma colheita lançada neste plano até agora."
             }
           />
         ) : (
@@ -353,6 +350,7 @@ export function PlanDetailScreen({ route, navigation }: Props) {
               <ExecutionRow
                 key={execution.id}
                 execution={execution}
+                unit={plan.crop?.unit}
                 canWrite={canWrite}
                 onEdit={() =>
                   rootNavigation.navigate("ExecutionForm", { plan, execution })
@@ -373,6 +371,7 @@ export function PlanDetailScreen({ route, navigation }: Props) {
         <FAB
           icon="plus"
           label="Registrar colheita"
+          color="#FFFFFF"
           style={styles.fab}
           onPress={() => rootNavigation.navigate("ExecutionForm", { plan })}
         />
@@ -383,11 +382,11 @@ export function PlanDetailScreen({ route, navigation }: Props) {
           visible={pendingDelete !== null}
           onDismiss={() => setPendingDelete(null)}
         >
-          <Dialog.Title>Excluir apontamento</Dialog.Title>
+          <Dialog.Title>Excluir colheita</Dialog.Title>
           <Dialog.Content>
             <Text variant="bodyMedium">
-              O registro de {formatDate(pendingDelete?.harvestDate ?? null)}{" "}
-              será removido.
+              A colheita de {formatDate(pendingDelete?.harvestDate ?? null)}{" "}
+              será removida.
             </Text>
           </Dialog.Content>
           <Dialog.Actions>
@@ -405,7 +404,7 @@ export function PlanDetailScreen({ route, navigation }: Props) {
           <Dialog.Title>Excluir plano</Dialog.Title>
           <Dialog.Content>
             <Text variant="bodyMedium">
-              O plano e os apontamentos ligados a ele deixam de aparecer. Não dá
+              O plano e as colheitas registradas nele deixam de aparecer. Não dá
               para desfazer.
             </Text>
           </Dialog.Content>
@@ -433,11 +432,13 @@ export function PlanDetailScreen({ route, navigation }: Props) {
 
 function ExecutionRow({
   execution,
+  unit,
   canWrite,
   onEdit,
   onDelete,
 }: {
   execution: ProductionExecution;
+  unit: MeasurementUnit | null | undefined;
   canWrite: boolean;
   onEdit: () => void;
   onDelete: () => void;
@@ -447,11 +448,25 @@ function ExecutionRow({
       <Card.Content style={styles.executionRow}>
         <View style={styles.flex}>
           <Text variant="titleSmall">
-            {formatNumber(execution.actualYield)}
+            {formatNumber(execution.actualYield)} {unitLabel(unit)}
+            {unit && unit !== "KG" ? (
+              <Text variant="bodySmall" style={styles.muted}>
+                {"  "}({formatNumber(execution.actualYieldKg)} kg)
+              </Text>
+            ) : null}
           </Text>
           <Text variant="bodySmall" style={styles.muted}>
-            Colheita em {formatDate(execution.harvestDate)}
+            Colhida em {formatDate(execution.harvestDate)}
           </Text>
+          {execution.status === "VALIDATED" ? (
+            <Text variant="bodySmall" style={styles.validated}>
+              Validada pelo técnico
+            </Text>
+          ) : execution.status === "REJECTED" ? (
+            <Text variant="bodySmall" style={styles.rejected}>
+              Recusada pelo técnico · não conta no colhido
+            </Text>
+          ) : null}
           {/*
             Mostra a coordenada e a precisão, não só que existe: sem o raio de
             erro não dá para saber se a posição localiza o talhão ou a cidade.
@@ -568,8 +583,10 @@ function Info({
 }
 
 const styles = StyleSheet.create({
+  validated: { color: brand.primary, marginTop: 2 },
+  rejected: { color: brand.danger, marginTop: 2 },
   container: { flex: 1, backgroundColor: brand.background },
-  content: { padding: spacing.lg, gap: spacing.md, paddingBottom: 96 },
+  content: { padding: spacing.lg, gap: spacing.md, paddingBottom: 128 },
   card: { backgroundColor: brand.surface, borderColor: brand.border },
   cardContent: { gap: spacing.md },
   cardActions: { flexDirection: "row", justifyContent: "flex-end" },

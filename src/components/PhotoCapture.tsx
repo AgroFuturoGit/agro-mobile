@@ -95,7 +95,7 @@ export function PhotoCapture({
               <Image
                 source={{ uri: attachment.uri }}
                 style={styles.imagem}
-                accessibilityLabel="Foto anexada ao apontamento"
+                accessibilityLabel="Foto anexada à colheita"
               />
               <IconButton
                 icon="close"

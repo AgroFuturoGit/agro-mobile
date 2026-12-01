@@ -66,9 +66,7 @@ export function PlansScreen({ route, navigation }: Props) {
 
   const plans = useMemo(
     () =>
-      farmerId
-        ? overlayPlans(farmerId, plansQuery.data ?? [], entries)
-        : [],
+      farmerId ? overlayPlans(farmerId, plansQuery.data ?? [], entries) : [],
     [farmerId, plansQuery.data, entries],
   );
 
@@ -78,8 +76,7 @@ export function PlansScreen({ route, navigation }: Props) {
     });
   }, [navigation, farmerName]);
 
-  const resolving =
-    myFarmerQuery.loading || (!farmerId && !plansQuery.error);
+  const resolving = myFarmerQuery.loading || (!farmerId && !plansQuery.error);
   const farmerError = myFarmerQuery.error;
 
   if (farmerError && !farmerId) {
@@ -163,6 +160,7 @@ export function PlansScreen({ route, navigation }: Props) {
         <FAB
           icon="plus"
           label="Novo plano"
+          color="#FFFFFF"
           style={styles.fab}
           onPress={() => rootNavigation.navigate("PlanForm", { farmerId })}
         />
@@ -209,7 +207,10 @@ function PlanCard({
 
         <View style={styles.metrics}>
           <Metric label="Área" value={`${formatNumber(plan.plantedArea)} ha`} />
-          <Metric label="Produção" value={formatNumber(plan.expectedYield)} />
+          <Metric
+            label="Meta"
+            value={`${formatNumber(plan.expectedYield)} kg`}
+          />
           <Metric
             label="Plantio"
             value={formatDate(plan.plannedPlantingDate)}
@@ -239,7 +240,7 @@ function Metric({ label, value }: { label: string; value: string }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: brand.background },
-  list: { padding: spacing.lg, gap: spacing.md, paddingBottom: 96 },
+  list: { padding: spacing.lg, gap: spacing.md, paddingBottom: 128 },
   emptyContent: { flexGrow: 1 },
   card: { backgroundColor: brand.surface, borderColor: brand.border },
   cardContent: { gap: spacing.md },

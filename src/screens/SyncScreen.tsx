@@ -60,7 +60,7 @@ export function SyncScreen() {
                 <Text variant="bodySmall" style={styles.muted}>
                   {online
                     ? `Rede: ${connectionType}`
-                    : "Os registros ficam guardados no aparelho"}
+                    : "O que você registrar fica guardado no aparelho"}
                 </Text>
               </View>
             </View>
