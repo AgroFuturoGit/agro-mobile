@@ -31,12 +31,15 @@ import {
   computeComparison,
   deleteProductionExecution,
   deleteProductionPlan,
+  executionPhotos,
+  fetchExecutionAttachments,
   fetchProductionExecutions,
   fetchProductionPlans,
   overlayExecutions,
   overlayPlans,
   type ProductionExecution,
   type ProductionPlan,
+  type ServerAttachment,
 } from "@/domain/production";
 import { useCachedQuery } from "@/hooks/use-cached-query";
 import { ApiError } from "@/lib/api";
@@ -355,6 +358,12 @@ export function PlanDetailScreen({ route, navigation }: Props) {
                 onEdit={() =>
                   rootNavigation.navigate("ExecutionForm", { plan, execution })
                 }
+                onOpenPhotos={() =>
+                  rootNavigation.navigate("ExecutionPhotos", {
+                    executionId: execution.id,
+                    subtitle: `${plan.crop?.name ?? "Colheita"} · ${formatNumber(execution.actualYield)} ${unitLabel(plan.crop?.unit)} em ${formatDate(execution.harvestDate)}`,
+                  })
+                }
                 onDelete={() => setPendingDelete(execution)}
               />
             ))}
@@ -435,14 +444,28 @@ function ExecutionRow({
   unit,
   canWrite,
   onEdit,
+  onOpenPhotos,
   onDelete,
 }: {
   execution: ProductionExecution;
   unit: MeasurementUnit | null | undefined;
   canWrite: boolean;
+  onOpenPhotos: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
+  // Quantas fotos a colheita tem: as do servidor e as que ainda estão na fila.
+  const { entries } = useSync();
+  const attachmentsQuery = useCachedQuery<ServerAttachment[]>(
+    isLocalId(execution.id) ? null : CacheKeys.attachments(execution.id),
+    () => fetchExecutionAttachments(execution.id),
+  );
+  const photoCount = executionPhotos(
+    execution.id,
+    attachmentsQuery.data ?? [],
+    entries,
+  ).length;
+
   return (
     <Card mode="outlined" style={styles.card}>
       <Card.Content style={styles.executionRow}>
@@ -525,6 +548,22 @@ function ExecutionRow({
                 : ""}
             </Text>
           ) : null}
+
+          {photoCount > 0 ? (
+            <Text
+              variant="bodySmall"
+              style={styles.photoLink}
+              onPress={onOpenPhotos}
+              accessibilityRole="button"
+            >
+              <MaterialCommunityIcons
+                name="camera-outline"
+                size={13}
+                color={brand.primary}
+              />{" "}
+              {photoCount === 1 ? "Ver 1 foto" : `Ver ${photoCount} fotos`}
+            </Text>
+          ) : null}
         </View>
 
         {execution.pending ? (
@@ -584,6 +623,12 @@ function Info({
 
 const styles = StyleSheet.create({
   validated: { color: brand.primary, marginTop: 2 },
+  photoLink: {
+    color: brand.primary,
+    fontWeight: "600",
+    marginTop: spacing.xs,
+    paddingVertical: spacing.xs,
+  },
   rejected: { color: brand.danger, marginTop: 2 },
   container: { flex: 1, backgroundColor: brand.background },
   content: { padding: spacing.lg, gap: spacing.md, paddingBottom: 128 },

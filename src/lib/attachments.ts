@@ -152,3 +152,44 @@ function parseBody(body: string): unknown {
     return body;
   }
 }
+
+/**
+ * Cópia local para exibir uma foto que já está no servidor. Fica no cache, e
+ * não no diretório do app: ao contrário da foto à espera de envio, esta tem
+ * outra cópia no servidor e pode ser baixada de novo se o sistema a apagar.
+ */
+function viewingDirectory(): Directory {
+  const dir = new Directory(Paths.cache, "attachments-view");
+  if (!dir.exists) dir.create({ intermediates: true });
+  return dir;
+}
+
+/**
+ * Baixa a foto com o token — a rota é autenticada, então o `<Image>` não
+ * consegue buscá-la sozinho — e devolve o arquivo local. Uma vez baixada,
+ * abre sem rede.
+ */
+export async function loadAttachmentForViewing(
+  attachmentId: string,
+  url: string,
+): Promise<string> {
+  const destino = new File(viewingDirectory(), `${attachmentId}.jpg`);
+  if (destino.exists && destino.size > 0) return destino.uri;
+
+  const token = getAuthToken();
+  try {
+    const file = await File.downloadFileAsync(
+      `${getApiBaseUrl()}${url}`,
+      destino,
+      {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        idempotent: true,
+      },
+    );
+    return file.uri;
+  } catch (error) {
+    // Um download pela metade não pode passar por foto pronta na próxima vez.
+    discardAttachmentFile(destino.uri);
+    throw new OfflineError("Não foi possível baixar a foto.", error);
+  }
+}
