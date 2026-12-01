@@ -9,6 +9,7 @@ import { ActivityIndicator, Text } from "react-native-paper";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSync } from "@/contexts/SyncContext";
 import { ExecutionFormScreen } from "@/screens/ExecutionFormScreen";
+import { ExecutionPhotosScreen } from "@/screens/ExecutionPhotosScreen";
 import { FarmerPickerScreen } from "@/screens/FarmerPickerScreen";
 import { LoginScreen } from "@/screens/LoginScreen";
 import { PlanDetailScreen } from "@/screens/PlanDetailScreen";
@@ -47,9 +48,7 @@ function PlansNavigator() {
   // FARMER cai direto nos próprios planos (`/farmers/me`); os outros
   // perfis precisam escolher o agricultor antes.
   const initialRouteName =
-    user?.role === "FARMER"
-      ? ("Plans" as const)
-      : ("FarmerPicker" as const);
+    user?.role === "FARMER" ? ("Plans" as const) : ("FarmerPicker" as const);
 
   return (
     <PlansStack.Navigator initialRouteName={initialRouteName}>
@@ -179,6 +178,11 @@ export function RootNavigator() {
             name="Tabs"
             component={TabsNavigator}
             options={{ headerShown: false }}
+          />
+          <RootStack.Screen
+            name="ExecutionPhotos"
+            component={ExecutionPhotosScreen}
+            options={{ title: "Fotos da colheita" }}
           />
           <RootStack.Group
             screenOptions={{ presentation: "modal", headerShown: false }}

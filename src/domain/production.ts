@@ -564,9 +564,101 @@ export async function enqueueExecutionAttachments(
       label: `Foto da colheita de ${formatDate(harvestDate)}`,
       upload: attachment,
       meta: { planId, executionId },
-      invalidates: [CacheKeys.executions(planId)],
+      invalidates: [
+        CacheKeys.executions(planId),
+        CacheKeys.attachments(executionId),
+      ],
     });
   }
+}
+
+// ----- Fotos de uma colheita -----
+
+/** Anexo já aceito pelo servidor. A imagem é baixada à parte, com o token. */
+export type ServerAttachment = {
+  id: string;
+  executionId: string;
+  clientId: string | null;
+  /** Caminho relativo à API, já com os dois ids. */
+  url: string;
+  createdAt: string | null;
+};
+
+type AttachmentApiResponse = {
+  id: string;
+  productionExecutionId: string;
+  clientId: string | null;
+  url: string;
+  createdAt: string | null;
+};
+
+export function fetchExecutionAttachments(
+  executionId: string,
+): Promise<ServerAttachment[]> {
+  return apiRequest<AttachmentApiResponse[]>(
+    `/production-executions/${executionId}/attachments`,
+    { method: "GET" },
+  ).then((list) =>
+    list.map((raw) => ({
+      id: raw.id,
+      executionId: raw.productionExecutionId,
+      clientId: raw.clientId ?? null,
+      url:
+        raw.url ??
+        `/production-executions/${raw.productionExecutionId}/attachments/${raw.id}`,
+      createdAt: raw.createdAt ?? null,
+    })),
+  );
+}
+
+/**
+ * Uma foto como a tela mostra: ou já está no servidor, ou ainda está na fila
+ * e, portanto, no próprio aparelho.
+ */
+export type ExecutionPhoto = {
+  key: string;
+  server: ServerAttachment | null;
+  /** Arquivo local de uma foto que ainda não subiu. */
+  localUri: string | null;
+};
+
+/**
+ * Junta o que o servidor já tem com o que ainda está na fila. Sem isso a foto
+ * tirada sem sinal só apareceria depois de sincronizar — justamente quando o
+ * agricultor mais precisa confirmar que ela foi guardada.
+ */
+export function executionPhotos(
+  executionId: string,
+  server: ServerAttachment[],
+  entries: OutboxEntry[],
+): ExecutionPhoto[] {
+  // O servidor devolve o `clientId` do envio: uma foto que subiu enquanto o
+  // item ainda não saiu da fila não pode aparecer duas vezes.
+  const sentClientIds = new Set(
+    server.map((item) => item.clientId).filter(Boolean),
+  );
+
+  const pending: ExecutionPhoto[] = entries
+    .filter(
+      (entry) =>
+        entry.kind === "attachment.upload" &&
+        entry.meta.executionId === executionId &&
+        entry.upload &&
+        !sentClientIds.has(entry.upload.clientId),
+    )
+    .map((entry) => ({
+      key: `local:${entry.upload!.clientId}`,
+      server: null,
+      localUri: entry.upload!.uri,
+    }));
+
+  const sent: ExecutionPhoto[] = server.map((item) => ({
+    key: `server:${item.id}`,
+    server: item,
+    localUri: null,
+  }));
+
+  return [...sent, ...pending];
 }
 
 // ----- Sobreposição do que está na fila -----

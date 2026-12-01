@@ -29,6 +29,8 @@ export type RootStackParamList = {
   // depender de releitura da API.
   PlanForm: { farmerId: string; plan?: ProductionPlan };
   ExecutionForm: { plan: ProductionPlan; execution?: ProductionExecution };
+  /** Só o id: a lista vem do servidor e da fila, que podem mudar com a tela aberta. */
+  ExecutionPhotos: { executionId: string; subtitle: string };
   Reauth: undefined;
 };
 

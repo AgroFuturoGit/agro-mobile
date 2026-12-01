@@ -19,6 +19,7 @@ export const CacheKeys = {
   plan: (planId: string) => `plan:${planId}`,
   executions: (planId: string) => `executions:plan:${planId}`,
   comparison: (planId: string) => `comparison:plan:${planId}`,
+  attachments: (executionId: string) => `attachments:execution:${executionId}`,
   crops: "crops",
   harvests: "harvests",
 } as const;

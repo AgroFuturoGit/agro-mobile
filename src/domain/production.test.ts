@@ -3,6 +3,7 @@ import {
   computeComparison,
   createProductionExecution,
   type ExecutionApiResponse,
+  executionPhotos,
   mapExecution,
   mapPlan,
   overlayExecutions,
@@ -580,5 +581,81 @@ describe("leitura da API", () => {
       actualYieldKg: 30,
       harvestDate: "2026-08-01",
     });
+  });
+});
+
+describe("executionPhotos", () => {
+  function foto(clientId: string, executionId = "exec-1"): OutboxEntry {
+    return {
+      ...entry("attachment.upload", { planId: "plan-1", executionId }),
+      id: `local-${clientId}`,
+      upload: {
+        clientId,
+        uri: `file:///attachments/${clientId}.jpg`,
+        filename: `${clientId}.jpg`,
+        mimeType: "image/jpeg",
+        sizeBytes: 1000,
+        capturedAt: "2026-12-01T10:00:00.000Z",
+      },
+    };
+  }
+
+  function noServidor(id: string, clientId: string | null) {
+    return {
+      id,
+      executionId: "exec-1",
+      clientId,
+      url: `/production-executions/exec-1/attachments/${id}`,
+      createdAt: null,
+    };
+  }
+
+  /**
+   * A foto tirada sem sinal precisa aparecer antes de sincronizar: é quando o
+   * agricultor mais quer confirmar que ela ficou guardada.
+   */
+  it("mostra a foto que ainda está na fila, pelo arquivo do aparelho", () => {
+    const fotos = executionPhotos("exec-1", [], [foto("a")]);
+
+    expect(fotos).toEqual([
+      {
+        key: "local:a",
+        server: null,
+        localUri: "file:///attachments/a.jpg",
+      },
+    ]);
+  });
+
+  it("junta as do servidor com as da fila", () => {
+    const fotos = executionPhotos(
+      "exec-1",
+      [noServidor("s1", "x")],
+      [foto("a")],
+    );
+
+    expect(fotos.map((item) => item.key)).toEqual(["server:s1", "local:a"]);
+  });
+
+  it("não conta duas vezes a foto que já subiu e ainda não saiu da fila", () => {
+    const fotos = executionPhotos(
+      "exec-1",
+      [noServidor("s1", "a")],
+      [foto("a")],
+    );
+
+    expect(fotos.map((item) => item.key)).toEqual(["server:s1"]);
+  });
+
+  it("ignora fotos de outras colheitas e itens que não são foto", () => {
+    const fotos = executionPhotos(
+      "exec-1",
+      [],
+      [
+        foto("b", "exec-2"),
+        entry("execution.update", { planId: "plan-1", executionId: "exec-1" }),
+      ],
+    );
+
+    expect(fotos).toEqual([]);
   });
 });
